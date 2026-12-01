@@ -43,7 +43,9 @@ export const DAGS_LIST_SHOW_RECENT_TASKS_KEY = "dags_list_show_recent_tasks";
 
 // Dag-scoped keys
 export const dagRunsLimitKey = (dagId: string) => `dag_runs_limit-${dagId}`;
-export const directionKey = (dagId: string) => `direction-${dagId}`;
+// POC: one direction for every graph, so clicking from an asset graph to a Dag graph (or
+// between Dags) keeps the same orientation. The id is kept so callers don't change.
+export const directionKey = (_graphId: string) => "graph-direction";
 export const openGroupsKey = (dagId: string) => `${dagId}/open-groups`;
 export const allGroupsKey = (dagId: string) => `${dagId}/all-groups`;
 

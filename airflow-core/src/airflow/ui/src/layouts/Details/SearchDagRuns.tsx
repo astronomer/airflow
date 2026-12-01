@@ -62,7 +62,7 @@ export const SearchDagRuns = ({
   const [found, setFound] = useState<Array<DagRunSearchOption>>();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { groupId, taskId } = useParams();
+  const { groupId, mapIndex, taskId } = useParams();
   const { pathname } = useLocation();
 
   // The task in view carries across the switch, through the same builder the grid and keyboard
@@ -81,6 +81,7 @@ export const SearchDagRuns = ({
             dagId,
             isGroup: groupId !== undefined,
             isMapped,
+            mapIndex,
             runId: selected.value,
             taskId: groupId ?? taskId ?? "",
           });

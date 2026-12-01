@@ -79,9 +79,10 @@ const CustomEdge = ({ data, source, target }: Props) => {
         <LinePath
           data={[section.startPoint, ...(section.bendPoints ?? []), section.endPoint]}
           key={section.id}
+          opacity={(rest as { isPending?: boolean }).isPending ? 0.7 : 1}
           stroke={edgeStrokeColor}
-          strokeDasharray={rest.isSetupTeardown ? "10,5" : undefined}
-          strokeWidth={isSelected ? 3 : 1}
+          strokeDasharray={rest.isSetupTeardown ? "10,5" : (rest as { isPending?: boolean }).isPending ? "3,4" : undefined}
+          strokeWidth={isSelected ? 3 : (rest as { isUsed?: boolean }).isUsed ? 2.5 : 1}
           x={(point: ElkPoint) => point.x}
           y={(point: ElkPoint) => point.y}
         />

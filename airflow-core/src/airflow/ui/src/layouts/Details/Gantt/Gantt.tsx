@@ -20,6 +20,7 @@ import { useRef } from "react";
 import type { RefObject } from "react";
 
 import { Box, Flex } from "@chakra-ui/react";
+import dayjs from "dayjs";
 import { useParams, useSearchParams } from "react-router-dom";
 
 import { useGanttServiceGetGanttData } from "openapi/queries";
@@ -30,6 +31,7 @@ import {
   GANTT_ROW_OFFSET_PX,
   GANTT_TOP_PADDING_PX,
 } from "src/layouts/Details/Grid/constants";
+import { useMappedRows } from "src/layouts/Details/Grid/useMappedRows";
 import { flattenNodes } from "src/layouts/Details/Grid/utils";
 
 import { SearchParamsKeys } from "src/constants/searchParams";
@@ -39,10 +41,11 @@ import { NavigationModes, useNavigation } from "src/hooks/navigation";
 import { useGridRuns } from "src/queries/useGridRuns";
 import { useGridStructure } from "src/queries/useGridStructure";
 import { useGridTiSummariesStream } from "src/queries/useGridTISummaries";
+import { useRunDeadline } from "src/queries/useRunDeadline";
 import { isStatePending, useAutoRefresh } from "src/utils";
 
 import { GanttTimeline } from "./GanttTimeline";
-import { buildGanttRowSegments, computeGanttTimeRangeMs, transformGanttData } from "./utils";
+import { buildGanttRowSegments, computeGanttTimeRangeMs, transformGanttData, type GanttDataItem } from "./utils";
 
 const GANTT_STANDALONE_VIRTUALIZER_PADDING_START_PX = GANTT_TOP_PADDING_PX + GANTT_AXIS_HEIGHT_PX;
 
@@ -140,6 +143,12 @@ export const Gantt = ({
   );
 
   const { flatNodes } = flattenNodes(dagStructure, openGroupIds);
+  const { cells: mappedCells, rows } = useMappedRows({
+    dagId,
+    flatNodes,
+    runIds: runId ? [runId] : [],
+    summariesByRunId,
+  });
 
   const { setMode } = useNavigation({
     onToggleGroup: toggleGroupId,
@@ -155,13 +164,56 @@ export const Gantt = ({
   const ganttDataItems =
     isLoading || runId === "" ? [] : transformGanttData({ allTries, flatNodes, gridSummaries });
 
-  const rowSegments = buildGanttRowSegments(flatNodes, ganttDataItems);
+  // Expanded mapped tasks: one bar per map index on the current page (same rows as the Grid).
+  const mappedItems: Array<GanttDataItem> = rows
+    .filter((row) => row.mapParent !== undefined && !row.isPager)
+    .flatMap((row) => {
+      const ti = mappedCells.get(`${runId}|${row.mapParent}|${row.mapIndex}`);
 
-  const { maxMs, minMs } = computeGanttTimeRangeMs({
+      if (!ti?.start_date) {
+        return [];
+      }
+      const start = dayjs(ti.start_date).valueOf();
+      const end = ti.end_date ? dayjs(ti.end_date).valueOf() : Date.now();
+      const queued = ti.queued_when ? dayjs(ti.queued_when).valueOf() : start;
+      const base = {
+        isMapped: true,
+        mapIndex: ti.map_index,
+        rowId: row.id,
+        state: ti.state,
+        taskId: ti.task_id,
+        tryNumber: ti.try_number,
+        y: row.id,
+      };
+
+      return [
+        ...(start - queued > 0 ? [{ ...base, state: "queued" as const, x: [queued, start] as [number, number] }] : []),
+        { ...base, end_when: ti.end_date, start_when: ti.start_date, x: [start, Math.max(end, start + 1)] as [number, number] },
+      ];
+    });
+  const rowSegments = buildGanttRowSegments(rows, [...ganttDataItems, ...mappedItems]);
+
+  const { maxMs: dataMaxMs, minMs } = computeGanttTimeRangeMs({
     ganttItems: ganttDataItems,
     selectedRun,
     selectedTimezone,
   });
+  const deadline = useRunDeadline({
+    dagId,
+    runEnd: selectedRun?.end_date,
+    runId: runId === "" ? undefined : runId,
+    runStart: selectedRun?.start_date,
+    runState: selectedRun?.state,
+  });
+  // Stretch the axis to a deadline that matters (missed or close), or one just past the bars;
+  // a far-off one would squash the run, so it's only named at the right edge.
+  const dataSpan = Math.max(1, dataMaxMs - minMs);
+  const showDeadlineOnAxis =
+    deadline !== undefined &&
+    deadline.time >= minMs &&
+    (deadline.status === "missed" || deadline.status === "close" || deadline.time <= dataMaxMs + dataSpan * 0.5);
+  const maxMs =
+    showDeadlineOnAxis && deadline.time > dataMaxMs ? deadline.time + dataSpan * 0.03 : dataMaxMs;
 
   const virtualizerScrollPaddingStart = usesSharedScroll
     ? GANTT_ROW_OFFSET_PX
@@ -175,7 +227,9 @@ export const Gantt = ({
     Boolean(selectedRun) && dagId ? (
       <GanttTimeline
         dagId={dagId}
-        flatNodes={flatNodes}
+        deadline={deadline}
+        deadlineOnAxis={showDeadlineOnAxis}
+        flatNodes={rows}
         gridSummaries={gridSummaries}
         maxMs={maxMs}
         minMs={minMs}

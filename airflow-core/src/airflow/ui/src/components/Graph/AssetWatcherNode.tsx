@@ -16,25 +16,27 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box, Flex, Heading, HStack, LinkOverlay } from "@chakra-ui/react";
+import { Box, Flex, Heading, HStack, LinkOverlay, Text } from "@chakra-ui/react";
 import type { NodeProps, Node as NodeType } from "@xyflow/react";
 import { FiEye } from "react-icons/fi";
 
 import { RouterLink } from "src/system-components";
 
+import Time from "../Time";
 import { TriggerStatusBadge } from "../TriggerStatusBadge";
 import { NodeWrapper } from "./NodeWrapper";
+import { depStatusStyles } from "./depStatusStyles";
 import type { CustomNodeProps } from "./reactflowUtils";
 
 export const AssetWatcherNode = ({
-  data: { height, label, triggerId, triggerStatus, width },
+  data: { depStatus, height, isSelected, label, lineage, triggerId, triggerStatus, width },
 }: NodeProps<NodeType<CustomNodeProps, "asset-watcher">>) => (
   <NodeWrapper>
     <Flex
       bg="bg"
-      borderColor="border"
+      borderColor={isSelected ? "border.inverted" : "border"}
       borderRadius={5}
-      borderWidth={2}
+      borderWidth={isSelected ? 4 : 2}
       cursor="default"
       flexDirection="column"
       gap={1}
@@ -42,6 +44,7 @@ export const AssetWatcherNode = ({
       px={3}
       py={1}
       width={`${width}px`}
+      {...depStatusStyles(depStatus, isSelected)}
     >
       <HStack>
         <Heading ml={-2} size="sm">
@@ -59,6 +62,13 @@ export const AssetWatcherNode = ({
           <TriggerStatusBadge size="sm" status={triggerStatus} />
         </Box>
       )}
+      {lineage?.event ? (
+        // the event this watcher produced on the chain; "one of these" when several could have
+        <Text color="fg.muted" fontSize="sm">
+          {lineage.inferred ? "One of these · " : ""}
+          <Time datetime={lineage.event.timestamp} />
+        </Text>
+      ) : undefined}
     </Flex>
   </NodeWrapper>
 );

@@ -18,31 +18,35 @@
  */
 import { Flex, Heading, HStack, LinkOverlay, Text } from "@chakra-ui/react";
 import type { NodeProps, Node as NodeType } from "@xyflow/react";
-import { useTranslation } from "react-i18next";
 import { FiDatabase } from "react-icons/fi";
-import { useParams, Link as RouterLink } from "react-router-dom";
+import { useParams, useSearchParams, Link as RouterLink } from "react-router-dom";
 
-import { useAssetServiceGetAssetEvents, useDagRunServiceGetUpstreamAssetEvents } from "openapi/queries";
+import {
+  useAssetServiceGetAssetEvents,
+  useAssetServiceNextRunAssets,
+  useDagRunServiceGetUpstreamAssetEvents,
+} from "openapi/queries";
 
 import Time from "../Time";
 import { NodeWrapper } from "./NodeWrapper";
+import { depStatusStyles } from "./depStatusStyles";
 import type { CustomNodeProps } from "./reactflowUtils";
 
 export const AssetNode = ({
-  data: { height, id, isSelected, label, width },
+  data: { depStatus, height, id, isSelected, label, lineage, width },
 }: NodeProps<NodeType<CustomNodeProps, "asset">>) => {
-  const { t: translate } = useTranslation("components");
   const { dagId = "", runId = "" } = useParams();
   const { data: upstreamEventsData } = useDagRunServiceGetUpstreamAssetEvents(
     { dagId, dagRunId: runId },
     undefined,
-    { enabled: Boolean(dagId) && Boolean(runId) },
+    { enabled: Boolean(dagId) && Boolean(runId), refetchInterval: 15_000 },
   );
 
   const { data: downstreamEventsData } = useAssetServiceGetAssetEvents(
     { sourceDagId: dagId, sourceRunId: runId },
     undefined,
-    { enabled: Boolean(dagId) && Boolean(runId) },
+    // the selected run's tasks may still be producing events
+    { enabled: Boolean(dagId) && Boolean(runId), refetchInterval: 15_000 },
   );
 
   const assetEvent = [
@@ -52,13 +56,29 @@ export const AssetNode = ({
 
   const assetId = id.replace("asset:", "");
 
+  // No run selected: show the event this Dag has already received toward its next run (queued),
+  // so a Dag waiting on an asset condition shows which inputs have arrived.
+  // same endpoint as the Dag header's Schedule
+  const { data: nextRunData } = useAssetServiceNextRunAssets({ dagId }, undefined, {
+    enabled: Boolean(dagId) && !runId,
+  });
+  // a selected run or partition shows its own chain's event, never what is queued for the next run
+  const [searchParams] = useSearchParams();
+  const queuedEvent =
+    runId || searchParams.has("partition") || lineage?.event
+      ? undefined
+      : nextRunData?.events.find((event) => String(event.id) === assetId && Boolean(event.last_update));
+  const status = queuedEvent ? "happened" : depStatus;
+  const shownEvent = lineage?.event ?? assetEvent;
+
   return (
     <NodeWrapper>
       <Flex
-        bg="bg"
+        bg="bg.muted"
         borderColor={isSelected ? "border.inverted" : "border"}
         borderRadius={5}
         borderWidth={isSelected ? 4 : 2}
+        {...depStatusStyles(status, isSelected)}
         cursor="default"
         flexDirection="column"
         height={`${height}px`}
@@ -71,21 +91,25 @@ export const AssetNode = ({
             <FiDatabase />
           </Heading>
           <LinkOverlay asChild>
-            <RouterLink to={`/assets/${assetId}`}>{label}</RouterLink>
+            <RouterLink style={{ color: "var(--chakra-colors-fg-info)" }} to={`/assets/${assetId}${shownEvent ? `?event=${shownEvent.id}` : ""}`}>
+              {label}
+            </RouterLink>
           </LinkOverlay>
         </HStack>
-        {assetEvent === undefined ? undefined : (
-          <>
-            <Text color="fg.muted">
-              <Time datetime={assetEvent.timestamp} />
-            </Text>
-            {assetEvent.created_dagruns.length && assetEvent.created_dagruns.length > 1 ? (
-              <Text color="fg.muted" fontSize="sm">
-                {translate("graph.otherDagRuns")}
-              </Text>
-            ) : undefined}
-          </>
-        )}
+        {queuedEvent ? (
+          <Text color="fg.muted" fontSize="sm">
+            <Time datetime={queuedEvent.last_update} />
+          </Text>
+        ) : shownEvent ? (
+          // only the time: the graph's edges already show where the event came from and went
+          <Text color="fg.muted" fontSize="sm">
+            <Time datetime={shownEvent.timestamp} />
+          </Text>
+        ) : !runId && depStatus === "pending" ? (
+          <Text color="fg.muted" fontSize="sm" fontStyle="italic">
+            Waiting for an event
+          </Text>
+        ) : undefined}
       </Flex>
     </NodeWrapper>
   );

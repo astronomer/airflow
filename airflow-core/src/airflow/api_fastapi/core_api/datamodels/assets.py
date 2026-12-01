@@ -174,10 +174,34 @@ class AssetAliasResponse(BaseModel):
     group: str
 
 
+class AssetAliasAssetReference(BaseModel):
+    """An asset an alias has resolved to."""
+
+    id: int
+    name: str
+    uri: str
+
+
+class AssetAliasDetailResponse(AssetAliasResponse):
+    """
+    Asset alias with what it resolved to and who consumes it.
+
+    POC: only the alias list and detail routes return these; an event's ``source_aliases`` stay light.
+    """
+
+    resolved_assets: list[AssetAliasAssetReference] = Field(validation_alias="assets", default=[])
+    scheduled_dag_ids: list[str] = Field(validation_alias="scheduled_dags", default=[])
+
+    @field_validator("scheduled_dag_ids", mode="before")
+    @classmethod
+    def _dag_ids(cls, value: object) -> object:
+        return [getattr(ref, "dag_id", ref) for ref in value] if isinstance(value, list) else value
+
+
 class AssetAliasCollectionResponse(BaseModel):
     """Asset alias collection response."""
 
-    asset_aliases: Iterable[AssetAliasResponse]
+    asset_aliases: Iterable[AssetAliasDetailResponse]
     total_entries: int
 
 
@@ -227,6 +251,8 @@ class AssetEventResponse(BaseModel):
     created_dagruns: list[DagRunAssetReference]
     timestamp: datetime
     partition_key: str | None = None
+    # Aliases the event was emitted through (POC: lets the UI put the alias on the event's chain).
+    source_aliases: list[AssetAliasResponse] = []
 
     @field_validator("extra", mode="after")
     @classmethod
@@ -246,6 +272,8 @@ class QueuedEventResponse(BaseModel):
 
     dag_id: str
     asset_id: int
+    # The exact event behind this queue entry (the queue already stores it).
+    asset_event_id: int | None = None
     created_at: datetime
     dag_display_name: str = Field(validation_alias=AliasPath("dag_model", "dag_display_name"))
 

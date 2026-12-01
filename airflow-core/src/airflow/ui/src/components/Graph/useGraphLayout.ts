@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { ElkNode } from "elkjs";
 import ElkConstructor, { type ELK } from "elkjs/lib/elk-api.js";
 
@@ -60,6 +60,7 @@ export type LayoutNode = ElkNode & NodeResponse;
 type LayoutProps = {
   direction: Direction;
   openGroupIds: Array<string>;
+  partitions?: Record<string, number>;
   versionNumber?: number;
 } & StructureDataResponse;
 
@@ -68,9 +69,12 @@ export const useGraphLayout = ({
   edges,
   nodes,
   openGroupIds = [],
+  partitions,
   versionNumber,
 }: LayoutProps) =>
   useQuery({
+    // keep showing the previous layout while a new one (e.g. a time-ordered one) is computed
+    placeholderData: keepPreviousData,
     queryFn: async () => {
       const font = `bold 18px ${globalThis.getComputedStyle(document.body).fontFamily}`;
 
@@ -81,6 +85,7 @@ export const useGraphLayout = ({
         font,
         nodes,
         openGroupIds,
+        partitions,
       });
 
       // 2. use elk to generate the size and position of nodes and edges
@@ -109,5 +114,5 @@ export const useGraphLayout = ({
 
       return { edges: formattedEdges, nodes: flattenedData.nodes };
     },
-    queryKey: ["graphLayout", nodes, openGroupIds, versionNumber, edges, direction],
+    queryKey: ["graphLayout", nodes, openGroupIds, versionNumber, edges, direction, partitions],
   });

@@ -16,15 +16,17 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Flex, Heading, HStack } from "@chakra-ui/react";
+import { Flex, Heading, HStack, LinkOverlay } from "@chakra-ui/react";
 import type { NodeProps, Node as NodeType } from "@xyflow/react";
 import { PiRectangleDashed } from "react-icons/pi";
+import { Link as RouterLink } from "react-router-dom";
 
 import { NodeWrapper } from "./NodeWrapper";
+import { depStatusStyles } from "./depStatusStyles";
 import type { CustomNodeProps } from "./reactflowUtils";
 
 export const AliasNode = ({
-  data: { height, isSelected, label, width },
+  data: { depStatus, height, isSelected, label, width },
 }: NodeProps<NodeType<CustomNodeProps, "asset">>) => (
   <NodeWrapper>
     <Flex
@@ -38,12 +40,17 @@ export const AliasNode = ({
       px={3}
       py={isSelected ? 0 : 1}
       width={`${width}px`}
+      {...depStatusStyles(depStatus, isSelected)}
     >
       <HStack>
         <Heading size="sm">
           <PiRectangleDashed />
         </Heading>
-        {label}
+        <LinkOverlay asChild>
+          <RouterLink style={{ color: "var(--chakra-colors-fg-info)" }} to={`/asset_aliases/${encodeURIComponent(label)}`}>
+            {label}
+          </RouterLink>
+        </LinkOverlay>
       </HStack>
     </Flex>
   </NodeWrapper>

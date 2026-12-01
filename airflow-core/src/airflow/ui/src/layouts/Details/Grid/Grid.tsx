@@ -56,6 +56,7 @@ import { useGridPagination } from "./useGridPagination";
 import { useGridRunsWithVersionFlags } from "./useGridRunsWithVersionFlags";
 import { useGridScrollRestore } from "./useGridScrollRestore";
 import { buildSelectableGroups, getCoveredCellKeys, useGridSelection } from "./useGridSelection";
+import { useMappedRows } from "./useMappedRows";
 import { estimateTaskNameColumnWidthPx, flattenNodes } from "./utils";
 
 dayjs.extend(dayjsDuration);
@@ -180,6 +181,7 @@ export const Grid = ({
   // each TI-summaries stream line re-renders every column instead of only the run whose summary changed.
   const { flatNodes } = useMemo(() => flattenNodes(dagStructure, openGroupIds), [dagStructure, openGroupIds]);
   const selectableGroups = useMemo(() => buildSelectableGroups(dagStructure), [dagStructure]);
+  const { cells: mappedCells, rows } = useMappedRows({ dagId, flatNodes, runIds, summariesByRunId });
 
   const taskNameColumnWidthPx = showGantt ? estimateTaskNameColumnWidthPx(flatNodes) : undefined;
 
@@ -232,7 +234,7 @@ export const Grid = ({
   const headerPad = usesSharedScroll ? GANTT_ROW_OFFSET_PX : GRID_INNER_SCROLL_PADDING_START_PX;
 
   const rowVirtualizer = useVirtualizer({
-    count: flatNodes.length,
+    count: rows.length,
     estimateSize: () => ROW_HEIGHT,
     // @tanstack/react-virtual: pass element resolver inline; hook tracks scroll container via its own subscriptions.
     getScrollElement: () =>
@@ -347,7 +349,8 @@ export const Grid = ({
           {...taskNameColumnStyles}
         >
           <TaskNames
-            nodes={flatNodes}
+            defaultRunId={gridRuns?.[0]?.run_id}
+            nodes={rows}
             onRowClick={handleRowClick}
             tiSummaries={selectedRunId === undefined ? undefined : summariesByRunId.get(selectedRunId)}
             virtualItems={virtualItems}
@@ -358,7 +361,8 @@ export const Grid = ({
           {gridRuns?.map((dr: GridRunsResponse) => (
             <TaskInstancesColumn
               key={dr.run_id}
-              nodes={flatNodes}
+              mappedCells={mappedCells}
+              nodes={rows}
               onCellClick={handleCellClick}
               run={dr}
               selectedCellKeys={selectedCellKeys}

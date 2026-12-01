@@ -41,6 +41,8 @@ export type GanttDataItem = {
   queued_when?: string | null;
   regionId?: string;
   regionIndex?: number;
+  /** Row this segment is drawn in when it differs from taskId (expanded mapped-task child rows). */
+  rowId?: string;
   scheduled_when?: string | null;
   /** Actual task execution start_date — consistent across all segments of the same try. */
   start_when?: string | null;
@@ -239,10 +241,11 @@ export const buildGanttRowSegments = (
   const byTaskId = new Map<string, Array<GanttDataItem>>();
 
   for (const item of items) {
-    const list = byTaskId.get(item.taskId) ?? [];
+    const key = item.rowId ?? item.taskId;
+    const list = byTaskId.get(key) ?? [];
 
     list.push(item);
-    byTaskId.set(item.taskId, list);
+    byTaskId.set(key, list);
   }
 
   return flatNodes.map((node) => byTaskId.get(node.id) ?? []);
@@ -333,6 +336,7 @@ export const getGanttSegmentTo = ({
     dagId,
     isGroup: Boolean(isGroup),
     isMapped: Boolean(isMapped),
+    mapIndex: item.rowId !== undefined && item.mapIndex !== undefined ? String(item.mapIndex) : undefined,
     runId,
     taskId,
   });
@@ -404,6 +408,12 @@ export const buildGanttTimeAxisTicks = (
     const elapsedMs = tickCount > 1 && isLastTick ? spanMs : tickIndex * stepMs;
     const labelAlign: GanttAxisTickLabelAlign =
       tickCount === 1 || tickIndex === 0 ? "left" : isLastTick ? "right" : "center";
+
+    // The end tick keeps the true span, so it can land just past the previous snapped tick
+    // ("1m 20s" then "1m 22s") and the two labels collide; keep the end, drop the near one.
+    if (isLastTick && tickIndex > 1 && spanMs - (tickIndex - 1) * stepMs < stepMs / 2) {
+      ticks.pop();
+    }
 
     ticks.push({
       label: formatElapsedMsForGanttAxis(elapsedMs, locale),

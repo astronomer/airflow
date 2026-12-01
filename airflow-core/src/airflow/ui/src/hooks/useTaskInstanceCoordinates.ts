@@ -16,14 +16,21 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useSearchParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 
 import { SearchParamsKeys } from "src/constants/searchParams";
 
 /** The coordinate naming the task instance a page shows, as the url carries it. */
 export const useTaskInstanceCoordinates = () => {
   const [searchParams] = useSearchParams();
+  const { mapIndex } = useParams();
   const regionIndex = searchParams.get(SearchParamsKeys.REGION_INDEX);
+
+  // A map index already names the instance and the API rejects it alongside a region coordinate.
+  // Links into a mapped instance can carry a loop's coordinate over from where they came from.
+  if (mapIndex !== undefined && Number(mapIndex) >= 0) {
+    return { regionId: undefined, regionIndex: undefined };
+  }
 
   return {
     regionId: searchParams.get(SearchParamsKeys.REGION_ID) ?? undefined,

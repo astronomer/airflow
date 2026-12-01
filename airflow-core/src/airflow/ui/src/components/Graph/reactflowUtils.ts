@@ -26,6 +26,9 @@ import type { LayoutNode } from "./useGraphLayout";
 export type CustomNodeProps = {
   assetCondition?: NodeResponse["asset_condition_type"];
   childCount?: number;
+  conditionStatus?: { met: number; satisfied: boolean; total: number };
+  // POC: dependency-graph status ("waiting" treatment) and its explanation
+  depStatus?: import("./useDependencyTimings").DependencyStatus;
   depth?: number;
   height?: number;
   id: string;
@@ -36,9 +39,15 @@ export type CustomNodeProps = {
   isOpen?: boolean;
   isSelected?: boolean;
   label: string;
+  lineage?: import("./useEventLineage").LineageEntry;
   loopMaxIterations?: number;
+  /** Elastic graph: this node is one unrolled pass of a loop body task. */
+  loopPass?: import("./timeModes").LoopPass;
+  note?: string;
   operator?: string | null;
   setupTeardownType?: NodeResponse["setup_teardown_type"];
+  /** The real task id when the node id is a clone (e.g. "improve::pass2"). */
+  taskId?: string;
   taskInstance?: LightGridTaskInstanceSummary;
   team?: string | null;
   tooltip?: string | null;

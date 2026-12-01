@@ -16,6 +16,9 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+import i18next from "i18next";
+
+import { MAPPED_CARD_WIDTH, mappedCardHeight } from "./MappedCard";
 import type { ElkNode, ElkExtendedEdge, ElkShape } from "elkjs";
 
 import type { EdgeResponse, NodeResponse } from "openapi/requests/types.gen";
@@ -64,6 +67,8 @@ export type GenerateElkProps = {
   font: string;
   nodes: Array<NodeResponse>;
   openGroupIds?: Array<string>;
+  /** Elastic mode: ELK partition (time rank) per top-level node, so layers follow time. */
+  partitions?: Record<string, number>;
 };
 
 // ---------------------------------------------------------------------------
@@ -296,6 +301,7 @@ export const generateElkGraph = ({
   font,
   nodes,
   openGroupIds,
+  partitions,
 }: GenerateElkProps): ElkNode => {
   let filteredEdges = unformattedEdges;
 
@@ -356,6 +362,19 @@ export const generateElkGraph = ({
         isOpen,
         label: node.label,
         layoutOptions: {
+          // An open group is as wide as its children, which can be narrower than its header:
+          // icon + name + loop icon + "3/10" + the "- N Tasks" button.
+          "elk.nodeSize.constraints": "MINIMUM_SIZE",
+          // ELK reads this pair along the layout's axes, so vertical layouts take it swapped.
+          "elk.nodeSize.minimum": ((minWidth: number) =>
+            direction === "DOWN" || direction === "UP" ? `(80, ${minWidth})` : `(${minWidth}, 80)`)(
+            Math.ceil(
+              getTextWidth(node.label, font) +
+                (node.is_loop ? getTextWidth(` 10/${node.loop_max_iterations ?? 10}`, font) + 24 : 0) +
+                getTextWidth(`- ${node.children.length} Tasks`, font) +
+                70,
+            ),
+          ),
           "elk.padding": "[top=80,left=15,bottom=15,right=15]",
           ...(direction === "RIGHT" ? { "elk.portConstraints": "FIXED_SIDE" } : {}),
         },
@@ -375,7 +394,10 @@ export const generateElkGraph = ({
       });
     }
 
-    const label = `${node.label}${node.is_mapped ? "[1000]" : ""}${node.children ? ` + ${node.children.length} tasks` : ""}`;
+    // a mapped task carries a group-style "+ 1000 mapped" toggle on its header, budget for it
+    const label = `${node.label}${node.is_mapped ? "[1000]" : ""}${node.children ? ` + ${node.children.length} tasks` : ""}${
+      node.is_mapped && !node.children ? " + 1000 mapped" : ""
+    }`;
     let width = getTextWidth(label, font) + 16; // 16 for icons
 
     // Budget the inline loop-iteration badge's width too, else it overlaps the "+ N tasks" button.
@@ -385,11 +407,23 @@ export const generateElkGraph = ({
     const hasStateBar = Boolean(node.is_mapped) || Boolean(node.children);
     let height = hasStateBar ? 90 : 80;
 
+    // POC: an expanded mapped task becomes a card with a page of map indexes.
+    const {expandedMapped} = (node as { expandedMapped?: { count: number; hasPager: boolean } });
+
+    if (expandedMapped) {
+      height = mappedCardHeight(expandedMapped.count, expandedMapped.hasPager);
+      width = Math.max(width, MAPPED_CARD_WIDTH);
+    }
+
     if (node.type === "join") {
       width = 10;
       height = 10;
     } else if (node.type === "asset-condition") {
-      width = 30;
+      // Fit the 18px icon, a 4px gap and the bold xs "All" / "Any" label, plus padding and border.
+      const conditionLabel = i18next.t(node.asset_condition_type === "and-gate" ? "expression.all" : "expression.any");
+
+      // room for a "10/10" progress count after the label, plus a 2px state border
+      width = Math.ceil(4 + 4 + 18 + 4 + getTextWidth(`${conditionLabel} 10/10`, font.replace(/\d+px/u, "12px")) + 4 + 4);
       height = 30;
     }
 
@@ -417,7 +451,14 @@ export const generateElkGraph = ({
     };
   };
 
-  const children = nodes.map(formatChildNode);
+  const children = nodes.map(formatChildNode).map((child) =>
+    partitions?.[child.id] === undefined
+      ? child
+      : {
+          ...child,
+          layoutOptions: { ...child.layoutOptions, "elk.partitioning.partition": String(partitions[child.id]) },
+        },
+  );
   const edges = filteredEdges.map((fe) => formatElkEdge(fe, font));
 
   return {
@@ -435,6 +476,7 @@ export const generateElkGraph = ({
       // edges. For flat DAGs (no open groups) omitting it simplifies ELK's task.
       ...(Boolean(openGroupIds?.length) ? { hierarchyHandling: "INCLUDE_CHILDREN" } : {}),
       "spacing.edgeLabel": "10.0",
+      ...(partitions ? { "elk.partitioning.activate": "true" } : {}),
     },
   };
 };

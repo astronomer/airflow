@@ -42,6 +42,8 @@ type Props = {
   readonly dagId: string;
   readonly hasNote?: boolean;
   readonly instance: LightGridTaskInstanceSummary;
+  /** An expanded group or mapped task: its children carry the detail, so the summary recedes. */
+  readonly isExpanded?: boolean;
   readonly isGroup?: boolean;
   readonly isMapped?: boolean | null;
   // Set only while cells are multi-selected, and then it alone decides which cells are outlined.
@@ -57,6 +59,7 @@ export const GridTI = ({
   dagId,
   hasNote = false,
   instance,
+  isExpanded,
   isGroup,
   isMapped,
   isMultiSelected,
@@ -65,7 +68,12 @@ export const GridTI = ({
   runId,
   taskId,
 }: Props) => {
-  const { groupId: selectedGroupId, runId: selectedRunId, taskId: selectedTaskId } = useParams();
+  const {
+    groupId: selectedGroupId,
+    mapIndex: selectedMapIndex,
+    runId: selectedRunId,
+    taskId: selectedTaskId,
+  } = useParams();
   const { colorMode = "light" } = useColorMode();
   const location = useLocation();
 
@@ -78,6 +86,8 @@ export const GridTI = ({
         dagId,
         isGroup,
         isMapped: Boolean(isMapped),
+        // switching runs on the same mapped task keeps the selected map index
+        mapIndex: isMapped && selectedTaskId === taskId ? selectedMapIndex : undefined,
         runId,
         taskId,
       })
@@ -89,7 +99,9 @@ export const GridTI = ({
     instance.latest_region_index,
   ).toString();
 
-  const isSelectedRow = selectedTaskId === taskId || selectedGroupId === taskId;
+  // an expanded mapped task hands the row selection to its selected map index row
+  const isSelectedRow =
+    (selectedTaskId === taskId && !(isExpanded && selectedMapIndex !== undefined)) || selectedGroupId === taskId;
   const isSelectedTaskInstance = isMultiSelected ?? (selectedRunId === runId && isSelectedRow);
   const selectedOutlineColor = SELECTED_TASK_OUTLINE_COLOR[colorMode];
   const isStacked = Boolean(isMapped) || Boolean(isGroup);
@@ -112,6 +124,7 @@ export const GridTI = ({
       id={`task-${taskId.replaceAll(".", "-")}`}
       justifyContent="center"
       key={taskId}
+      opacity={isExpanded ? 0.3 : 1}
       position="relative"
       py={0}
       transition="background-color 0.2s"

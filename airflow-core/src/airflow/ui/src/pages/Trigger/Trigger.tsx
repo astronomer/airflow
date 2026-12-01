@@ -20,6 +20,8 @@ import { Box } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
 import { FiLink, FiZap } from "react-icons/fi";
 import { MdDetails } from "react-icons/md";
+import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
+import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { Outlet, useParams } from "react-router-dom";
 
 import { useTriggerServiceGetTrigger } from "openapi/queries";
@@ -32,6 +34,8 @@ import { TriggerUsedBy } from "src/pages/Triggers/TriggerUsedBy";
 import { TriggersForbidden } from "src/pages/Triggers/TriggersForbidden";
 import { getTriggerClassName } from "src/pages/Triggers/getTriggerClassName";
 
+import { TriggerGraph } from "./Graph";
+
 import { BreadcrumbRow, CrumbLink, CrumbStack, CrumbText } from "src/components/Breadcrumb";
 import { ErrorAlert } from "src/components/ErrorAlert";
 import { HeaderCard } from "src/components/HeaderCard";
@@ -39,7 +43,18 @@ import { TriggerStatusBadge } from "src/components/TriggerStatusBadge";
 
 import { getErrorStatus, useAutoRefresh, useDocumentTitle } from "src/utils";
 
-export const Trigger = () => {
+// Same layout as the Asset page: the dependency graph on the left, the trigger's details on the right.
+export const Trigger = () => (
+  <ReactFlowProvider>
+    <TriggerLayout />
+  </ReactFlowProvider>
+);
+
+const TriggerLayout = () => {
+  const { i18n } = useTranslation();
+  const direction = i18n.dir();
+  const { fitView, getZoom } = useReactFlow();
+  const { defaultLayout, onLayoutChanged } = useDefaultLayout({ id: `trigger-${direction}` });
   const { t: translate } = useTranslation(["browse", "common", "dag"]);
   const { triggerId = "" } = useParams();
 
@@ -63,10 +78,10 @@ export const Trigger = () => {
   ];
 
   return (
-    <Box p={2}>
+    <>
       <BreadcrumbRow aria-label={translate("common:breadcrumb")} data-testid="trigger-breadcrumb" mb={3}>
         <CrumbLink shape={{ hasNotch: false, hasPoint: true }} to="/triggers">
-          <CrumbStack caption={translate("common:nav.browse")} value={translate("common:browse.triggers")} />
+          <CrumbStack caption={translate("common:nav.assets")} value={translate("common:browse.triggers")} />
         </CrumbLink>
         <CrumbText shape={{ hasNotch: true, hasPoint: false }}>
           <CrumbStack caption={translate("common:trigger_one")} isCurrent value={triggerId} />
@@ -86,7 +101,53 @@ export const Trigger = () => {
       )}
       <ProgressBar size="xs" visibility={isLoading ? "visible" : "hidden"} />
       {trigger === undefined ? undefined : (
-        <>
+        <Box flex={1} minH={0}>
+          <Group
+            defaultLayout={defaultLayout}
+            dir={direction}
+            onLayoutChanged={(layout, meta) => {
+              onLayoutChanged(layout, meta);
+              if (meta.isUserInteraction) {
+                const zoom = getZoom();
+
+                void fitView({ maxZoom: zoom, minZoom: zoom });
+              }
+            }}
+            orientation="horizontal"
+          >
+            <Panel defaultSize={70} id="trigger-graph" minSize={6}>
+              <Box
+                borderColor="bg.muted"
+                borderRadius="md"
+                borderWidth="2px"
+                height="calc(100% - 12px)"
+                overflow="hidden"
+                position="relative"
+              >
+                <TriggerGraph />
+              </Box>
+            </Panel>
+            <Separator className="resize-handle">
+              <Box
+                _hover={{ bg: "info.solid" }}
+                borderRadius="full"
+                cursor="col-resize"
+                height="calc(100% - 12px)"
+                mb={3}
+                w={1}
+              />
+            </Separator>
+            <Panel defaultSize={30} id="trigger-details" minSize={20}>
+              <Box
+                display="flex"
+                flexDirection="column"
+                gap={3}
+                height="100%"
+                minH={0}
+                minW={0}
+                overflowY="auto"
+                paddingInlineStart={2}
+              >
           <HeaderCard
             icon={<FiZap />}
             stats={[
@@ -105,8 +166,11 @@ export const Trigger = () => {
           />
           <NavTabs tabs={tabs} />
           <Outlet />
-        </>
+              </Box>
+            </Panel>
+          </Group>
+        </Box>
       )}
-    </Box>
+    </>
   );
 };

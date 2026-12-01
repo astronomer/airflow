@@ -16,13 +16,22 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Flex, Text } from "@chakra-ui/react";
+import { Flex, HStack, Text } from "@chakra-ui/react";
 import type { NodeProps, Node as NodeType } from "@xyflow/react";
 
+import { StateBadge } from "src/components/StateBadge";
+
 import { NodeWrapper } from "./NodeWrapper";
+import { depStatusStyles } from "./depStatusStyles";
 import type { CustomNodeProps } from "./reactflowUtils";
 
-export const DefaultNode = ({ data: { height, label, width } }: NodeProps<NodeType<CustomNodeProps>>) => (
+/**
+ * Generic dependency node (TriggerDagRunOperator and ExternalTaskSensor links, name/uri refs). On a
+ * chain it shows the linking task's state, and says when the link is still waiting or only inferred.
+ */
+export const DefaultNode = ({
+  data: { depStatus, height, label, lineage, width },
+}: NodeProps<NodeType<CustomNodeProps>>) => (
   <NodeWrapper>
     <Flex
       bg="bg"
@@ -30,11 +39,30 @@ export const DefaultNode = ({ data: { height, label, width } }: NodeProps<NodeTy
       borderWidth={2}
       cursor="auto"
       flexDirection="column"
+      gap={1}
       height={`${height}px`}
       p={2}
       width={`${width}px`}
+      {...depStatusStyles(depStatus)}
     >
       <Text>{label}</Text>
+      {lineage?.run?.taskState ? (
+        <HStack gap={2}>
+          <StateBadge fontSize="xs" state={lineage.run.taskState}>
+            {lineage.run.taskState}
+          </StateBadge>
+          {lineage.waiting ? (
+            <Text color="fg.muted" fontSize="xs">
+              waiting
+            </Text>
+          ) : undefined}
+        </HStack>
+      ) : undefined}
+      {lineage?.inferred ? (
+        <Text color="fg.muted" fontSize="xs" fontStyle="italic">
+          matched by logical date
+        </Text>
+      ) : undefined}
     </Flex>
   </NodeWrapper>
 );

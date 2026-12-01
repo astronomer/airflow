@@ -56,9 +56,29 @@ const isPartitionStatus = (value: string): value is PartitionStatus =>
 
 const getColumns = (
   translate: (key: string) => string,
+  searchParams: URLSearchParams,
 ): Array<ColumnDef<DataTableFeatures, AssetPartitionResponse>> => [
   {
     accessorKey: "partition_key",
+    // POC: clicking a key selects that partition in the graph (and clears a selected event)
+    cell: ({ row: { original } }) => {
+      const isSelected = searchParams.get("partition") === original.partition_key;
+      const next = new URLSearchParams(searchParams);
+
+      next.delete("event");
+      if (isSelected) {
+        next.delete("partition");
+      } else {
+        next.set("partition", original.partition_key);
+      }
+
+      return (
+        <RouterLink fontWeight={isSelected ? "bold" : undefined} to={{ search: next.toString() }}>
+          {isSelected ? "● " : ""}
+          {original.partition_key}
+        </RouterLink>
+      );
+    },
     header: translate("common:dagRun.partitionKey"),
   },
   {
@@ -141,7 +161,7 @@ export const AssetPartitions = () => {
     },
   );
 
-  const columns = getColumns(translate);
+  const columns = getColumns(translate, searchParams);
 
   return (
     <Box display="flex" flex={1} flexDirection="column" gap={3} minH={0} overflow="auto" px={4} py={2}>

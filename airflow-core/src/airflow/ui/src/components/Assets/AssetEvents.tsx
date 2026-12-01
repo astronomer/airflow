@@ -33,8 +33,14 @@ import type { CardDef, TableState } from "../DataTable/types";
 import { AssetEvent } from "./AssetEvent";
 import { AssetEventsFilter } from "./AssetEventsFilter";
 
-const cardDef = (assetId?: number): CardDef<AssetEventResponse> => ({
-  card: ({ row }) => <AssetEvent assetId={assetId} event={row} />,
+const cardDef = (
+  assetId?: number,
+  onSelect?: (event: AssetEventResponse) => void,
+  selectedEventId?: number,
+): CardDef<AssetEventResponse> => ({
+  card: ({ row }) => (
+    <AssetEvent assetId={assetId} event={row} isSelected={row.id === selectedEventId} onSelect={onSelect} />
+  ),
   meta: {
     customSkeleton: <Skeleton height="120px" width="100%" />,
   },
@@ -44,6 +50,8 @@ type AssetEventProps = {
   readonly assetId?: number;
   readonly data?: AssetEventCollectionResponse;
   readonly isLoading?: boolean;
+  readonly onSelectEvent?: (event: AssetEventResponse) => void;
+  readonly selectedEventId?: number;
   readonly setOrderBy?: (order: string) => void;
   readonly setTableUrlState?: (state: TableState) => void;
   readonly showFilters?: boolean;
@@ -55,6 +63,8 @@ export const AssetEvents = ({
   assetId,
   data,
   isLoading,
+  onSelectEvent,
+  selectedEventId,
   setOrderBy,
   setTableUrlState,
   showFilters = false,
@@ -73,7 +83,7 @@ export const AssetEvents = ({
   return (
     <Box p={4} py={2} {...rest}>
       <DataTable
-        cardDef={cardDef(assetId)}
+        cardDef={cardDef(assetId, onSelectEvent, selectedEventId)}
         columns={[]}
         data={data?.asset_events ?? []}
         displayMode="card"

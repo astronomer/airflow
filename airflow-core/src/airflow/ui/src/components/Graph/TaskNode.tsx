@@ -20,13 +20,17 @@ import { Box, Button, Flex, HStack, LinkOverlay, Text, useToken } from "@chakra-
 import type { NodeProps, Node as NodeType } from "@xyflow/react";
 import { useTranslation } from "react-i18next";
 import { AiOutlineGroup } from "react-icons/ai";
+import { useParams, useSearchParams } from "react-router-dom";
 
 import { StateBadge } from "src/components/StateBadge";
 import TaskInstanceTooltip from "src/components/TaskInstanceTooltip";
 
 import { TaskIcon } from "src/assets/TaskIcon";
+import { SearchParamsKeys } from "src/constants/searchParams";
 import { useGroups } from "src/context/groups";
+import { useMappedExpansion } from "src/hooks/useMappedExpansion";
 
+import { MappedCard } from "./MappedCard";
 import { NodeWrapper } from "./NodeWrapper";
 import { SegmentedStateBar } from "./SegmentedStateBar";
 import { TaskLink } from "./TaskLink";
@@ -49,11 +53,13 @@ export const TaskNode = ({
     isLoop,
     isMapped,
     isOpen,
-    isSelected,
+    isSelected: isNodeSelected,
     label,
     loopMaxIterations,
+    loopPass,
     operator,
     setupTeardownType,
+    taskId: realTaskId,
     taskInstance,
     team,
     tooltip,
@@ -65,6 +71,19 @@ export const TaskNode = ({
 }: NodeProps<NodeType<CustomNodeProps, "task">>) => {
   const { t: translate } = useTranslation("components");
   const { toggleGroupId } = useGroups();
+  const { dagId: routeDagId = "", runId } = useParams();
+  const [searchParams] = useSearchParams();
+  const selectedIteration = searchParams.get(SearchParamsKeys.ITERATION);
+  // an unrolled pass is selected only when it is the selected iteration
+  const isSelected =
+    Boolean(isNodeSelected) &&
+    (loopPass === undefined || selectedIteration === null || selectedIteration === String(loopPass.iteration));
+  const mappedExpansion = useMappedExpansion();
+  // Toggles like a task group; the list itself is one run's instances, so it needs a run.
+  const isMappedTask = Boolean(isMapped) && !isGroup;
+  const isMappedOpen = isMappedTask && mappedExpansion.isExpanded(id);
+  const isMappedExpanded = isMappedOpen && runId !== undefined;
+  const mappedCount = Object.values(taskInstance?.child_states ?? {}).reduce((sum, count) => sum + (count ?? 0), 0);
   // Resolve the fill through Chakra so any token (dotted like "blue.500" or bare like "bg") becomes a
   // valid CSS color for the group color-mix; raw hex/CSS names pass through unchanged.
   const [resolvedFill] = useToken("colors", [uiColor ?? "transparent"]);
@@ -153,7 +172,7 @@ export const TaskNode = ({
                 <TaskLink
                   childCount={thisChildCount}
                   hasTaskInstance={hasTaskInstance}
-                  id={id}
+                  id={realTaskId ?? id}
                   isGroup={isGroup}
                   isLoop={isLoop}
                   isMapped={isMapped}
@@ -163,6 +182,7 @@ export const TaskNode = ({
                   latestRegionIndex={taskInstance?.latest_region_index}
                   loopIterationsRan={taskInstance?.loop_iterations_count}
                   loopMaxIterations={loopMaxIterations}
+                  loopPass={loopPass}
                   setupTeardownType={setupTeardownType}
                 />
               </LinkOverlay>
@@ -189,12 +209,33 @@ export const TaskNode = ({
               </Text>
             ) : undefined}
             {taskInstance === undefined ? undefined : (
-              <HStack>
+              <HStack justifyContent="space-between">
                 <StateBadge fontSize="xs" state={taskInstance.state}>
                   {taskInstance.state}
                 </StateBadge>
               </HStack>
             )}
+            {isMappedExpanded && runId !== undefined ? <MappedCard dagId={routeDagId} runId={runId} taskId={id} /> : undefined}
+            {isMappedTask ? (
+              <Button
+                className="nodrag"
+                height={8}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  event.preventDefault();
+                  mappedExpansion.toggle(id);
+                }}
+                position="absolute"
+                px={1}
+                right={0}
+                top={0}
+                variant="plain"
+                zIndex={2}
+              >
+                {isMappedOpen ? "- " : "+ "}
+                {mappedCount > 0 ? `${mappedCount} ` : ""}mapped
+              </Button>
+            ) : undefined}
             {isGroup ? (
               <Button
                 height={8}

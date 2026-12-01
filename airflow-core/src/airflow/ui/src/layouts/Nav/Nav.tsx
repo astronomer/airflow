@@ -182,6 +182,8 @@ export const Nav = () => {
         />
         <DagsButton authorizedMenuItems={authLinks?.authorized_menu_items ?? []} />
         <NavButton
+          // triggers are a tab of the assets list (POC)
+          alsoActiveOn={["/assets/*", "/triggers", "/triggers/*", "/asset_aliases", "/asset_aliases/*"]}
           data-testid="nav-assets-link"
           disabled={!authLinks?.authorized_menu_items.includes("Assets")}
           icon={FiDatabase}

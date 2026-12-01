@@ -27,11 +27,15 @@ import { TogglePause } from "src/components/TogglePause";
 import { DagIcon } from "src/assets/DagIcon";
 import { useAutoRefresh } from "src/utils";
 
+import { RunTypeIcon } from "src/components/RunTypeIcon";
+import { StateBadge } from "src/components/StateBadge";
+
 import { NodeWrapper } from "./NodeWrapper";
+import { depStatusStyles } from "./depStatusStyles";
 import type { CustomNodeProps } from "./reactflowUtils";
 
 export const DagNode = ({
-  data: { height, isOpen, isSelected, label, team, width },
+  data: { depStatus, height, isOpen, isSelected, label, lineage, note, team, width },
 }: NodeProps<NodeType<CustomNodeProps, "dag">>) => {
   const refetchInterval = useAutoRefresh({ dagId: label });
   const { data: dag } = useDagServiceGetDag({ dagId: label }, undefined, {
@@ -50,6 +54,7 @@ export const DagNode = ({
         borderColor={isSelected ? "border.inverted" : "border"}
         borderRadius={5}
         borderWidth={isSelected ? 4 : 2}
+        {...depStatusStyles(depStatus, isSelected)}
         cursor="default"
         flexDirection="column"
         height={`${height}px`}
@@ -71,6 +76,40 @@ export const DagNode = ({
         <LinkOverlay asChild>
           <RouterLink to={`/dags/${dag?.dag_id ?? label}`}>{dag?.dag_display_name ?? label}</RouterLink>
         </LinkOverlay>
+        {lineage?.run?.pruned ? (
+          // the chain points at a run that no longer exists (e.g. removed by `airflow db clean`)
+          <Text color="fg.muted" fontSize="xs" fontStyle="italic">
+            History removed · {lineage.run.runId}
+          </Text>
+        ) : lineage?.run ? (
+          // the run in the chain: its state, its type and a link to it
+          <HStack gap={1} overflow="hidden" position="relative" zIndex={1}>
+            <StateBadge fontSize="2xs" py={0} state={lineage.run.state ?? null}>
+              {lineage.run.state ?? "no status"}
+            </StateBadge>
+            {lineage.run.runType ? (
+              <span title={`${lineage.run.runType.replaceAll("_", " ")} run`}>
+                <RunTypeIcon runType={lineage.run.runType} />
+              </span>
+            ) : undefined}
+            <RouterLink
+              style={{ fontSize: "12px", overflow: "hidden", textDecoration: "underline", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              to={`/dags/${dag?.dag_id ?? label}/runs/${lineage.run.runId}`}
+            >
+              {lineage.run.runId}
+            </RouterLink>
+          </HStack>
+        ) : undefined}
+        {lineage?.inferred && !lineage.run?.pruned ? (
+          <Text color="fg.muted" fontSize="xs" fontStyle="italic">
+            Matched by logical date
+          </Text>
+        ) : undefined}
+        {note ? (
+          <Text color="fg.muted" fontSize="xs" fontStyle="italic" overflow="hidden" textOverflow="ellipsis" whiteSpace="nowrap">
+            {note}
+          </Text>
+        ) : undefined}
         {team !== undefined && team !== null ? (
           <Text
             color="fg.muted"

@@ -21,6 +21,8 @@ import { createContext } from "react";
 export type GroupsContextType = {
   allGroupIds: Array<string>;
   allOperators: Array<string>;
+  /** Mapped (non-group) tasks: their instance lists open and close like task groups. */
+  mappedTaskIds: Array<string>;
   openGroupIds: Array<string>;
   setAllGroupIds: (groupIds: Array<string>) => void;
   setOpenGroupIds: (groupIds: Array<string>) => void;

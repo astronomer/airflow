@@ -18,13 +18,15 @@
  */
 import type { MouseEvent } from "react";
 
-import { Box, type BoxProps } from "@chakra-ui/react";
+import { Box, type BoxProps, Flex } from "@chakra-ui/react";
 import type { VirtualItem } from "@tanstack/react-virtual";
-import { useParams } from "react-router-dom";
+import { Link as RouterLink, useParams, useSearchParams } from "react-router-dom";
 
 import type { GridRunsResponse, GridTISummaries } from "openapi/requests";
-import type { LightGridTaskInstanceSummary } from "openapi/requests/types.gen";
+import type { LightGridTaskInstanceSummary, TaskInstanceResponse } from "openapi/requests/types.gen";
 
+import { StateIcon } from "src/components/StateIcon";
+import TaskInstanceTooltip from "src/components/TaskInstanceTooltip";
 import { VersionIndicatorOptions } from "src/constants/showVersionIndicatorOptions";
 import type { GridCell } from "src/context/gridSelection";
 
@@ -35,6 +37,7 @@ import { getCellKey } from "./useGridSelection";
 import type { GridTask } from "./utils";
 
 type Props = {
+  readonly mappedCells?: Map<string, TaskInstanceResponse>;
   readonly nodes: Array<GridTask>;
   readonly onCellClick?: (event: MouseEvent<HTMLAnchorElement>, cell: GridCell) => void;
   readonly run: GridRunsResponse;
@@ -57,6 +60,7 @@ const taskInstanceCellBorderProps = (hideRowBorders: boolean, rowIndex: number):
       };
 
 export const TaskInstancesColumn = ({
+  mappedCells,
   nodes,
   onCellClick,
   run,
@@ -65,7 +69,8 @@ export const TaskInstancesColumn = ({
   tiSummaries,
   virtualItems,
 }: Props) => {
-  const { dagId = "", runId } = useParams();
+  const { dagId = "", mapIndex: selectedMapIndex, runId, taskId: selectedTaskId } = useParams();
+  const [searchParams] = useSearchParams();
   const isSelected = runId === run.run_id;
 
   const itemsToRender =
@@ -99,6 +104,60 @@ export const TaskInstancesColumn = ({
 
         if (!node) {
           return undefined;
+        }
+
+        if (node.mapParent !== undefined) {
+          const mapped = node.isPager ? undefined : mappedCells?.get(`${run.run_id}|${node.mapParent}|${node.mapIndex}`);
+          const isSelectedMapRow =
+            !node.isPager && node.mapParent === selectedTaskId && String(node.mapIndex) === selectedMapIndex;
+
+          return (
+            <Box
+              {...taskInstanceCellBorderProps(hideRowBorders, virtualItem.index)}
+              // the selected map index row's band runs through every run column (the crosshair)
+              bg={isSelectedMapRow ? "brand.emphasized" : undefined}
+              height={`${ROW_HEIGHT}px`}
+              key={`${node.id}-${run.run_id}`}
+              left={0}
+              position="absolute"
+              top={0}
+              transform={`translateY(${virtualItem.start}px)`}
+              width="18px"
+            >
+              {mapped ? (
+                <TaskInstanceTooltip openDelay={500} positioning={{ placement: "bottom" }} taskInstance={mapped}>
+                  <RouterLink
+                    replace
+                    to={{
+                      pathname: `/dags/${dagId}/runs/${run.run_id}/tasks/${node.mapParent}/mapped/${node.mapIndex}`,
+                      search: searchParams.toString(),
+                    }}
+                  >
+                    <Flex
+                      alignItems="center"
+                      bg={`${mapped.state ?? "none"}.solid`}
+                      borderRadius={4}
+                      color={`${mapped.state ?? "none"}.contrast`}
+                      height="14px"
+                      justifyContent="center"
+                      mt="3px"
+                      mx="2px"
+                      outline={
+                        isSelected && node.mapParent === selectedTaskId && String(node.mapIndex) === selectedMapIndex
+                          ? "2px solid"
+                          : undefined
+                      }
+                      outlineColor="blue.solid"
+                      outlineOffset="1px"
+                      width="14px"
+                    >
+                      <StateIcon size={10} state={mapped.state} />
+                    </Flex>
+                  </RouterLink>
+                </TaskInstanceTooltip>
+              ) : undefined}
+            </Box>
+          );
         }
 
         const taskInstance = taskInstanceMap.get(node.id);
@@ -155,6 +214,7 @@ export const TaskInstancesColumn = ({
               dagId={dagId}
               hasNote={taskInstance.has_note ?? false}
               instance={taskInstance}
+              isExpanded={(node.isGroup === true && node.isOpen === true) || node.isMappedOpen === true}
               isGroup={node.isGroup}
               isMapped={node.is_mapped}
               isMultiSelected={

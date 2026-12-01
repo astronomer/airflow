@@ -37,7 +37,8 @@ export const AssetEvents = () => {
 
   const { DAG_ID, END_DATE, PARTITION_KEY, SOURCE_MAP_INDEX, SOURCE_RUN_ID, START_DATE, TASK_ID } =
     SearchParamsKeys;
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedEventId = searchParams.get("event") === null ? undefined : Number(searchParams.get("event"));
   const sourceMapIndex = searchParams.get(SOURCE_MAP_INDEX);
 
   const { data, isLoading } = useAssetServiceGetAssetEvents(
@@ -76,6 +77,18 @@ export const AssetEvents = () => {
         assetId={assetId}
         data={data}
         isLoading={isLoading}
+        onSelectEvent={(event) => {
+          const next = new URLSearchParams(searchParams);
+
+          if (selectedEventId === event.id) {
+            next.delete("event");
+          } else {
+            next.set("event", String(event.id));
+            next.delete("partition");
+          }
+          setSearchParams(next, { replace: true });
+        }}
+        selectedEventId={selectedEventId}
         setOrderBy={setOrderBy}
         setTableUrlState={setTableURLState}
         showFilters

@@ -25,6 +25,7 @@ import { DefaultNode } from "./DefaultNode";
 import Edge from "./Edge";
 import { JoinNode } from "./JoinNode";
 import { TaskNode } from "./TaskNode";
+import { TimeBandNode, TimeBarNode } from "./TimeNodes";
 
 export const opacityStyle = (isFiltered: boolean | undefined) => ({
   opacity: isFiltered ? 0.2 : 1,
@@ -42,6 +43,8 @@ export const nodeTypes = {
   join: JoinNode,
   sensor: DefaultNode,
   task: TaskNode,
+  timeband: TimeBandNode,
+  timebar: TimeBarNode,
   trigger: DefaultNode,
 };
 

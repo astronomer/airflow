@@ -45,7 +45,6 @@ const loadAsset = lazyRoute(() => import("src/pages/Asset"), "Asset");
 const loadAssetEvents = lazyRoute(() => import("src/pages/Asset/AssetEvents"), "AssetEvents");
 const loadAssetPartitions = lazyRoute(() => import("src/pages/Asset/AssetPartitions"), "AssetPartitions");
 const loadAssetStateStore = lazyRoute(() => import("src/pages/Asset/AssetStateStore"), "AssetStateStore");
-const loadAssetsList = lazyRoute(() => import("src/pages/AssetsList"), "AssetsList");
 const loadConfigs = lazyRoute(() => import("src/pages/Configs"), "Configs");
 const loadConnections = lazyRoute(() => import("src/pages/Connections"), "Connections");
 const loadDag = lazyRoute(() => import("src/pages/Dag"), "Dag");
@@ -104,9 +103,57 @@ const loadTaskStateStore = lazyRoute(() => import("src/pages/TaskStateStore"), "
 const loadTrigger = lazyRoute(() => import("src/pages/Trigger"), "Trigger");
 const loadTriggerDetails = lazyRoute(() => import("src/pages/Trigger"), "Details");
 const loadTriggerUsedBy = lazyRoute(() => import("src/pages/Trigger"), "UsedBy");
-const loadTriggers = lazyRoute(() => import("src/pages/Triggers"), "Triggers");
 const loadVariables = lazyRoute(() => import("src/pages/Variables"), "Variables");
 const loadXCom = lazyRoute(() => import("src/pages/XCom"), "XCom");
+
+const loadAssetsListWithLayout = () =>
+  loadRouteModule(async () => {
+    const [{ AssetsLayout }, { AssetsList }] = await Promise.all([
+      import("src/layouts/AssetsLayout"),
+      import("src/pages/AssetsList"),
+    ]);
+
+    return {
+      element: (
+        <AssetsLayout>
+          <AssetsList />
+        </AssetsLayout>
+      ),
+    };
+  });
+
+const loadTriggersWithLayout = () =>
+  loadRouteModule(async () => {
+    const [{ AssetsLayout }, { Triggers }] = await Promise.all([
+      import("src/layouts/AssetsLayout"),
+      import("src/pages/Triggers"),
+    ]);
+
+    return {
+      element: (
+        <AssetsLayout>
+          <Triggers />
+        </AssetsLayout>
+      ),
+    };
+  });
+
+const loadAssetAliasesWithLayout = () =>
+  loadRouteModule(async () => {
+    const [{ AssetsLayout }, { AssetAliasesList }] = await Promise.all([
+      import("src/layouts/AssetsLayout"),
+      import("src/pages/AssetAliases"),
+    ]);
+
+    return {
+      element: (
+        <AssetsLayout>
+          <AssetAliasesList />
+        </AssetsLayout>
+      ),
+    };
+  });
+const loadAssetAlias = lazyRoute(() => import("src/pages/AssetAliases"), "AssetAlias");
 
 const loadDagRunsWithLayout = () =>
   loadRouteModule(async () => {
@@ -195,7 +242,7 @@ export const routerConfig = [
         path: "task_instances",
       },
       {
-        lazy: loadAssetsList,
+        lazy: loadAssetsListWithLayout,
         path: "assets",
       },
       {
@@ -265,8 +312,16 @@ export const routerConfig = [
         path: "jobs",
       },
       {
-        lazy: loadTriggers,
+        lazy: loadTriggersWithLayout,
         path: "triggers",
+      },
+      {
+        lazy: loadAssetAliasesWithLayout,
+        path: "asset_aliases",
+      },
+      {
+        lazy: loadAssetAlias,
+        path: "asset_aliases/:aliasName",
       },
       {
         children: [

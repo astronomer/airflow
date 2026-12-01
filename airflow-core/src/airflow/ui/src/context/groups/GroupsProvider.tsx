@@ -31,6 +31,13 @@ import { useDefaultTaskGroupsExpanded } from "src/hooks/useUserSettings";
 
 import { GroupsContext, type GroupsContextType } from "./Context";
 
+type StructureNode = { children?: Array<StructureNode> | null; id: string; is_mapped?: boolean | null };
+
+const findMappedTaskIds = (nodes: Array<StructureNode>): Array<string> =>
+  nodes.flatMap((node) =>
+    node.children ? findMappedTaskIds(node.children) : node.is_mapped ? [node.id] : [],
+  );
+
 type Props = {
   readonly dagId: string;
 } & PropsWithChildren;
@@ -66,6 +73,7 @@ export const GroupsProvider = ({ children, dagId }: Props) => {
   );
 
   const { allGroupIds: observedGroupIds, allOperators } = flattenGraphNodes(structure.nodes);
+  const mappedTaskIds = findMappedTaskIds(structure.nodes);
   const savedOpenGroupIds =
     sessionOpenGroupIds?.dagId === dagId ? sessionOpenGroupIds.groupIds : storedOpenGroupIds;
   const defaultOpenGroupIds = defaultTaskGroupsExpanded ? observedGroupIds : [];
@@ -120,6 +128,7 @@ export const GroupsProvider = ({ children, dagId }: Props) => {
   const value: GroupsContextType = {
     allGroupIds,
     allOperators,
+    mappedTaskIds,
     openGroupIds,
     setAllGroupIds,
     setOpenGroupIds: setOpenGroupIdsImmediate,

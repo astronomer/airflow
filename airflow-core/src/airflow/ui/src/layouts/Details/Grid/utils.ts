@@ -23,7 +23,13 @@ import { TASK_NAME_COLUMN_MIN_WIDTH_PX } from "./constants";
 export type GridTask = {
   depth: number;
   isGroup?: boolean;
+  // POC: synthetic rows for an expanded mapped task
+  isMappedOpen?: boolean;
   isOpen?: boolean;
+  isPager?: boolean;
+  mapIndex?: number;
+  mapParent?: string;
+  mapTotal?: number;
 } & GridNodeResponse;
 
 /**

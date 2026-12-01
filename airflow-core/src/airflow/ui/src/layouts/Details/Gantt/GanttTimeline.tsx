@@ -17,6 +17,7 @@
  * under the License.
  */
 import type { RefObject } from "react";
+import { GanttDependencies } from "./GanttDependencies";
 import { Fragment, useLayoutEffect, useRef, useState } from "react";
 
 import { Badge, Box, Flex, Text } from "@chakra-ui/react";
@@ -41,7 +42,9 @@ import TaskInstanceTooltip from "src/components/TaskInstanceTooltip";
 import { SearchParamsKeys } from "src/constants/searchParams";
 import { useColorMode } from "src/context/colorMode";
 import { useGroupMembers } from "src/queries/useIsLoopGroup";
+import { deadlineColor, type RunDeadline } from "src/queries/useRunDeadline";
 import { useDurationFormat } from "src/utils";
+import { getRelativeTime } from "src/utils/datetimeUtils";
 
 import {
   type GanttDataItem,
@@ -71,6 +74,8 @@ const GANTT_AXIS_TICK_HEIGHT_PX = 6;
 
 type Props = {
   readonly dagId: string;
+  readonly deadline?: RunDeadline;
+  readonly deadlineOnAxis?: boolean;
   readonly flatNodes: Array<GridTask>;
   readonly gridSummaries: Array<LightGridTaskInstanceSummary>;
   readonly maxMs: number;
@@ -112,6 +117,8 @@ const toTooltipSummary = (
 
 export const GanttTimeline = ({
   dagId,
+  deadline,
+  deadlineOnAxis = false,
   flatNodes,
   gridSummaries,
   maxMs,
@@ -124,7 +131,7 @@ export const GanttTimeline = ({
 }: Props) => {
   const { locale } = useDurationFormat();
   const location = useLocation();
-  const { groupId: selectedGroupId, taskId: selectedTaskId } = useParams();
+  const { groupId: selectedGroupId, mapIndex: selectedMapIndex, taskId: selectedTaskId } = useParams();
   const [searchParams] = useSearchParams();
   const { colorMode = "light" } = useColorMode();
   // Read from the structure rather than the id: a group declared with prefix_group_id=False
@@ -164,6 +171,7 @@ export const GanttTimeline = ({
   const summaryByTaskId = gridSummariesToTaskIdMap(gridSummaries);
   const maxTryByKey = buildMaxTryByKey(rowSegments.flat());
   const spanMs = Math.max(1, maxMs - minMs);
+  const deadlineLeftPct = deadline ? ((deadline.time - minMs) / spanMs) * 100 : 0;
 
   // Derive tick count from available width so labels never overlap.
   // Allow MIN_TICK_SPACING_PX per tick so labels never overlap.
@@ -262,11 +270,42 @@ export const GanttTimeline = ({
               </Text>
             </Fragment>
           ))}
+          {deadline && deadline.status !== "met" ? (
+            <Text
+              bg="bg"
+              color={deadlineColor(deadline.status)}
+              fontSize="xs"
+              fontWeight="semibold"
+              left={deadlineOnAxis ? `${deadlineLeftPct}%` : undefined}
+              lineHeight={1}
+              position="absolute"
+              px={1}
+              right={deadlineOnAxis ? undefined : 0}
+              title={deadline.name}
+              top={0}
+              transform={deadlineOnAxis ? (deadlineLeftPct > 80 ? "translateX(-100%)" : "translateX(-50%)") : undefined}
+              whiteSpace="nowrap"
+              zIndex={1}
+            >
+              {deadline.status === "missed"
+                ? "Deadline missed"
+                : deadlineOnAxis
+                  ? "Deadline"
+                  : `Deadline ${getRelativeTime(new Date(deadline.time).toISOString())} →`}
+            </Text>
+          ) : undefined}
         </Box>
       </Flex>
 
       <Box maxW="100%" minW={0} overflow="hidden" position="relative" ref={bodyRef} w="100%" zIndex={0}>
         <Box h={`${rowVirtualizer.getTotalSize()}px`} maxW="100%" position="relative" w="100%">
+          <GanttDependencies
+            flatNodes={flatNodes}
+            maxMs={maxMs}
+            minMs={minMs}
+            rowSegments={rowSegments}
+            width={bodyWidthPx}
+          />
           <Box
             aria-hidden
             h="100%"
@@ -290,6 +329,21 @@ export const GanttTimeline = ({
               />
             ))}
           </Box>
+          {deadline && deadlineOnAxis ? (
+            <Box
+              aria-hidden
+              borderColor={deadlineColor(deadline.status)}
+              borderLeftStyle={deadline.status === "upcoming" || deadline.status === "met" ? "dashed" : "solid"}
+              borderLeftWidth={2}
+              h="100%"
+              left={`calc(${deadlineLeftPct}% - 1px)`}
+              pointerEvents="none"
+              position="absolute"
+              top={0}
+              w={0}
+              zIndex={2}
+            />
+          ) : undefined}
           {virtualItems.map((vItem) => {
             const node = flatNodes[vItem.index];
 
@@ -309,7 +363,12 @@ export const GanttTimeline = ({
                   )
                 : allSegments;
             const taskId = node.id;
-            const isSelected = selectedTaskId === taskId || selectedGroupId === taskId;
+            // with a map index selected under an expanded mapped task, its row is selected, not the parent
+            const isSelected =
+              node.mapParent === undefined
+                ? (selectedTaskId === taskId && !(node.isMappedOpen && selectedMapIndex !== undefined)) ||
+                  selectedGroupId === taskId
+                : !node.isPager && node.mapParent === selectedTaskId && String(node.mapIndex) === selectedMapIndex;
             // What a pinned pass covers follows what is being looked at: one task instance is a
             // single row, while a task group is every task it holds, so the whole pass lights up.
             // Group ids are dotted paths, so a member is named for the group enclosing it.
@@ -367,6 +426,12 @@ export const GanttTimeline = ({
                       segments[segIndex - 1]?.taskInstanceId === segment.taskInstanceId &&
                       segments[segIndex - 1]?.tryNumber === tryNumber;
 
+                    // still running across a missed or close deadline: this task is holding the run up
+                    const crossesDeadline =
+                      deadline !== undefined &&
+                      (deadline.status === "missed" || deadline.status === "close") &&
+                      (state === "running" || state === "deferred" || state === "up_for_reschedule") &&
+                      x[1] >= deadline.time - 1;
                     const isPinnedPass =
                       inPinnedScope &&
                       pinnedPass !== null &&
@@ -421,7 +486,14 @@ export const GanttTimeline = ({
                               borderTopRightRadius={touchesNext ? 0 : barRadius}
                               borderTopStyle={isPinnedPass ? "solid" : undefined}
                               borderTopWidth={isPinnedPass ? "2px" : undefined}
+                              // inset: the row clips anything drawn outside the bar
+                              boxShadow={
+                                crossesDeadline
+                                  ? `inset 0 0 0 2px var(--chakra-colors-${deadlineColor(deadline.status).replace(".", "-")})`
+                                  : undefined
+                              }
                               colorPalette={state ?? "none"}
+                              data-crosses-deadline={crossesDeadline || undefined}
                               data-pinned-pass={isPinnedPass || undefined}
                               display="flex"
                               h="100%"
@@ -433,10 +505,14 @@ export const GanttTimeline = ({
                               // they read as an aggregate at a glance and don't get mistaken for
                               // a single long-running task.
                               style={
-                                node.isGroup === true
+                                node.isGroup === true || node.is_mapped === true
                                   ? {
                                       backgroundImage:
                                         "repeating-linear-gradient(45deg, rgba(255,255,255,0.4) 0px, rgba(255,255,255,0.4) 3px, transparent 3px, transparent 6px)",
+                                      // Layered like the Grid's group/mapped cells.
+                                      boxShadow: `0.5px 0.5px 0 0 var(--chakra-colors-bg), 2.5px 2.5px 0 0 var(--chakra-colors-${state ?? "none"}-solid)`,
+                                      // Expanded: the children carry the detail, so the summary recedes.
+                                      opacity: node.isOpen === true || node.isMappedOpen === true ? 0.3 : 1,
                                     }
                                   : undefined
                               }

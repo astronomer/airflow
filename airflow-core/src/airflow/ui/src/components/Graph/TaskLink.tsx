@@ -22,6 +22,7 @@ import { useParams, useSearchParams, Link as RouterLink } from "react-router-dom
 
 import { TaskName, type TaskNameProps } from "src/components/TaskName";
 
+import { SearchParamsKeys } from "src/constants/searchParams";
 import { taskNodeSeparator } from "src/utils/assetGraph";
 import { setExecutionCoordinates, stripExecutionParams } from "src/utils/executionParams";
 
@@ -33,10 +34,12 @@ type Props = {
   // the API rejects it. The graph draws the task once, so it points at the newest pass.
   readonly latestRegionId?: string | null;
   readonly latestRegionIndex?: number | null;
+  /** An unrolled loop pass (elastic graph): link to exactly that iteration. */
+  readonly loopPass?: { iteration: number; loopId?: string; regionId?: string | null; regionIndex?: number | null };
 } & TaskNameProps;
 
 export const TaskLink = forwardRef<HTMLAnchorElement, Props>(
-  ({ hasTaskInstance = true, id, isGroup, isMapped, latestRegionId, latestRegionIndex, ...rest }, ref) => {
+  ({ hasTaskInstance = true, id, isGroup, isMapped, latestRegionId, latestRegionIndex, loopPass, ...rest }, ref) => {
     const { dagId: urlDagId = "", groupId, runId, taskId: urlTaskId } = useParams();
     const [searchParams] = useSearchParams();
 
@@ -54,6 +57,17 @@ export const TaskLink = forwardRef<HTMLAnchorElement, Props>(
     const taskId = extractedTaskId ?? id;
 
     const includeRun = runId !== undefined && hasTaskInstance;
+    const search = setExecutionCoordinates(
+      stripExecutionParams(searchParams),
+      loopPass?.regionId ?? latestRegionId,
+      loopPass?.regionIndex ?? latestRegionIndex,
+    );
+
+    // same params a Gantt pass bar sets, so the breadcrumb and Gantt name this pass
+    if (loopPass?.loopId !== undefined) {
+      search.set(SearchParamsKeys.LOOP_ID, loopPass.loopId);
+      search.set(SearchParamsKeys.ITERATION, String(loopPass.iteration));
+    }
     const basePath = `/dags/${dagId}${includeRun ? `/runs/${runId}` : ""}`;
     const taskPath = isGroup
       ? includeRun && groupId === taskId
@@ -68,11 +82,7 @@ export const TaskLink = forwardRef<HTMLAnchorElement, Props>(
         ref={ref}
         to={{
           pathname: basePath + taskPath,
-          search: setExecutionCoordinates(
-            stripExecutionParams(searchParams),
-            latestRegionId,
-            latestRegionIndex,
-          ).toString(),
+          search: search.toString(),
         }}
       >
         <TaskName isGroup={isGroup} isMapped={isMapped} {...rest} />

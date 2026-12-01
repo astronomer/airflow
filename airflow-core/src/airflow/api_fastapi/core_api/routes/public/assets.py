@@ -61,7 +61,7 @@ from airflow.api_fastapi.common.parameters.asset import (
 from airflow.api_fastapi.common.router import AirflowRouter
 from airflow.api_fastapi.core_api.datamodels.assets import (
     AssetAliasCollectionResponse,
-    AssetAliasResponse,
+    AssetAliasDetailResponse,
     AssetCollectionResponse,
     AssetEventCollectionResponse,
     AssetEventResponse,
@@ -392,7 +392,7 @@ def get_asset_aliases(
     responses=create_openapi_http_exception_doc([status.HTTP_404_NOT_FOUND]),
     dependencies=[Depends(requires_access_asset_alias(method="GET"))],
 )
-def get_asset_alias(asset_alias_id: int, session: SessionDep):
+def get_asset_alias(asset_alias_id: int, session: SessionDep) -> AssetAliasDetailResponse:
     """Get an asset alias."""
     alias = session.scalar(select(AssetAliasModel).where(AssetAliasModel.id == asset_alias_id))
     if alias is None:
@@ -400,7 +400,7 @@ def get_asset_alias(asset_alias_id: int, session: SessionDep):
             status.HTTP_404_NOT_FOUND,
             f"The Asset Alias with ID: `{asset_alias_id}` was not found",
         )
-    return AssetAliasResponse.model_validate(alias)
+    return AssetAliasDetailResponse.model_validate(alias)
 
 
 @assets_router.get(
@@ -558,7 +558,8 @@ def create_asset_event(
     assets_event = asset_manager.register_asset_change(
         asset=asset_model,
         timestamp=timestamp,
-        extra=body.extra,
+        # who created it, so the UI can name the source of an event that has no task (POC: in extra)
+        extra={**body.extra, "created_by": user.get_name()},
         partition_key=body.partition_key,
         source_is_api=True,
         api_user_teams=api_user_teams,
@@ -700,6 +701,7 @@ def get_asset_queued_events(
             created_at=adrq.created_at,
             dag_id=adrq.target_dag_id,
             asset_id=adrq.asset_id,
+            asset_event_id=adrq.asset_event_id,
             dag_display_name=adrq.dag_model.dag_display_name,
         )
         for adrq in adrqs
@@ -789,6 +791,7 @@ def get_dag_asset_queued_events(
             created_at=adrq.created_at,
             dag_id=adrq.target_dag_id,
             asset_id=adrq.asset_id,
+            asset_event_id=adrq.asset_event_id,
             dag_display_name=adrq.dag_model.dag_display_name,
         )
         for adrq in adrqs

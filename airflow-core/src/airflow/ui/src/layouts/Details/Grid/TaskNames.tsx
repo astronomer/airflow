@@ -29,12 +29,15 @@ import type { GridTISummaries } from "openapi/requests";
 import { TaskName } from "src/components/TaskName";
 
 import { useGroups } from "src/context/groups";
+import { MAPPED_PAGE_SIZE, useMappedExpansion } from "src/hooks/useMappedExpansion";
 import { setExecutionCoordinates, stripExecutionParams } from "src/utils/executionParams";
 
 import { ROW_HEIGHT } from "./constants";
 import type { GridTask } from "./utils";
 
 type Props = {
+  /** Run to open a mapped child in when no run is selected (the newest run in the grid). */
+  readonly defaultRunId?: string;
   readonly depth?: number;
   readonly nodes: Array<GridTask>;
   readonly onRowClick?: () => void;
@@ -44,11 +47,12 @@ type Props = {
 
 const indent = (depth: number) => `${depth * 0.75 + 0.5}rem`;
 
-export const TaskNames = ({ nodes, onRowClick, tiSummaries, virtualItems }: Props) => {
+export const TaskNames = ({ defaultRunId, nodes, onRowClick, tiSummaries, virtualItems }: Props) => {
   const { t: translate } = useTranslation("dag");
   const { toggleGroupId } = useGroups();
-  const { dagId = "", groupId, taskId } = useParams();
+  const { dagId = "", groupId, mapIndex: selectedMapIndex, runId: selectedRunId, taskId } = useParams();
   const [searchParams] = useSearchParams();
+  const mappedExpansion = useMappedExpansion();
 
   const handleToggleGroup = (event: MouseEvent<HTMLSpanElement>) => {
     event.preventDefault();
@@ -102,7 +106,11 @@ export const TaskNames = ({ nodes, onRowClick, tiSummaries, virtualItems }: Prop
           return undefined;
         }
 
-        const isSelected = node.id === taskId || node.id === groupId;
+        const isSelected =
+          node.mapParent === undefined
+            ? // an expanded mapped task hands the selection to its selected map index row
+              (node.id === taskId && !(node.isMappedOpen && selectedMapIndex !== undefined)) || node.id === groupId
+            : !node.isPager && node.mapParent === taskId && String(node.mapIndex) === selectedMapIndex;
 
         return (
           <Box
@@ -125,7 +133,42 @@ export const TaskNames = ({ nodes, onRowClick, tiSummaries, virtualItems }: Prop
             transform={`translateY(${virtualItem.start}px)`}
             transition="background-color 0.2s"
           >
-            {node.isGroup ? (
+            {node.isPager ? (
+              <Flex alignItems="center" color="fg.muted" fontSize="xs" gap={2} height="100%" pl={indent(node.depth)}>
+                <chakra.button
+                  disabled={mappedExpansion.page === 0}
+                  onClick={() => mappedExpansion.setPage(mappedExpansion.page - 1)}
+                  px={1}
+                >
+                  ‹
+                </chakra.button>
+                <span>
+                  {mappedExpansion.page * MAPPED_PAGE_SIZE + 1}–
+                  {Math.min(node.mapTotal ?? 0, (mappedExpansion.page + 1) * MAPPED_PAGE_SIZE)} of {node.mapTotal ?? "?"}
+                </span>
+                <chakra.button
+                  disabled={(mappedExpansion.page + 1) * MAPPED_PAGE_SIZE >= (node.mapTotal ?? 0)}
+                  onClick={() => mappedExpansion.setPage(mappedExpansion.page + 1)}
+                  px={1}
+                >
+                  ›
+                </chakra.button>
+              </Flex>
+            ) : node.mapParent === undefined ? undefined : (
+              <Link _hover={{ textDecoration: "none" }} asChild display="inline">
+                <RouterLink
+                  onClick={onRowClick}
+                  replace
+                  to={{
+                    pathname: `/dags/${dagId}/runs/${selectedRunId ?? defaultRunId ?? ""}/tasks/${node.mapParent}/mapped/${node.mapIndex}`,
+                    search: searchParams.toString(),
+                  }}
+                >
+                  <TaskName color="fg.muted" fontSize="sm" fontWeight="normal" label={node.label} paddingLeft={indent(node.depth)} />
+                </RouterLink>
+              </Link>
+            )}
+            {node.mapParent === undefined ? node.isGroup ? (
               <Link
                 _hover={{ textDecoration: "none" }}
                 asChild
@@ -187,6 +230,7 @@ export const TaskNames = ({ nodes, onRowClick, tiSummaries, virtualItems }: Prop
                   }}
                 >
                   <TaskName
+                    display="inline"
                     fontSize="sm"
                     fontWeight="normal"
                     isMapped={Boolean(node.is_mapped)}
@@ -196,7 +240,26 @@ export const TaskNames = ({ nodes, onRowClick, tiSummaries, virtualItems }: Prop
                   />
                 </RouterLink>
               </Link>
-            )}
+            ) : undefined}
+            {Boolean(node.is_mapped) && !node.isGroup && node.mapParent === undefined ? (
+              <chakra.span
+                aria-label="Expand mapped task"
+                cursor="pointer"
+                display="inline-flex"
+                ml={1}
+                onClick={(event: MouseEvent<HTMLSpanElement>) => {
+                  event.stopPropagation();
+                  mappedExpansion.toggle(node.id);
+                }}
+                px={1}
+                verticalAlign="middle"
+              >
+                <FiChevronUp
+                  size={14}
+                  style={{ transform: `rotate(${mappedExpansion.isExpanded(node.id) ? 0 : 180}deg)`, transition: "transform 0.3s" }}
+                />
+              </chakra.span>
+            ) : undefined}
           </Box>
         );
       })}

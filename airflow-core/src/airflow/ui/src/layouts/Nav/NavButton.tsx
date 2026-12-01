@@ -32,6 +32,8 @@ const commonLabelProps: BoxProps = {
 };
 
 type NavButtonProps = {
+  /** Extra routes that also highlight a linked button (e.g. tabs that live under it). */
+  readonly alsoActiveOn?: Array<string>;
   readonly icon: ForwardRefExoticComponent<IconProps & RefAttributes<SVGSVGElement>> | IconType;
   readonly isExternal?: boolean;
   readonly pluginIcon?: ReactNode;
@@ -44,6 +46,7 @@ type NavButtonProps = {
 } & ButtonProps;
 
 export const NavButton = ({
+  alsoActiveOn = [],
   icon,
   isExternal = false,
   pluginIcon,
@@ -54,7 +57,7 @@ export const NavButton = ({
 }: NavButtonProps) => {
   const { pathname } = useLocation();
 
-  const activePaths = to === undefined ? [] : Array.isArray(to) ? to : [to];
+  const activePaths = [...(to === undefined ? [] : Array.isArray(to) ? to : [to]), ...alsoActiveOn];
   const isActive = activePaths.some((path) => matchPath({ end: path === "/", path }, pathname) !== null);
 
   const commonButtonProps: ButtonProps = {
