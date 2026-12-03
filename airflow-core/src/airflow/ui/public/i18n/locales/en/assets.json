@@ -8,15 +8,21 @@
   "assetMap": {
     "assetCount_one": "{{count}} asset",
     "assetCount_other": "{{count}} assets",
+    "collapseAll": "Collapse all",
     "collapseGroup": "Collapse group",
+    "expandAll": "Expand all",
     "expandGroup": "Expand group",
     "groupCount_one": "{{count}} group",
     "groupCount_other": "{{count}} groups",
+    "linkedAssetCount_one": "{{count}} linked asset",
+    "linkedAssetCount_other": "{{count}} linked assets",
     "list": "List",
     "map": "Map",
     "noEvents": "No events yet",
+    "noMatch": "No asset or Dag matches the search",
     "notUpdated_one": "{{count}} not updated by its latest run",
-    "notUpdated_other": "{{count}} not updated by their latest run"
+    "notUpdated_other": "{{count}} not updated by their latest run",
+    "searchPlaceholder": "Search assets, groups and Dags"
   },
   "assetStateStore": {
     "add": "Add Asset State Store",

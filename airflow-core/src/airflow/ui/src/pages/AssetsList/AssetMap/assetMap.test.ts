@@ -20,12 +20,20 @@ import { describe, expect, it } from "vitest";
 
 import type { BaseGraphResponse, NodeResponse } from "openapi/requests/types.gen";
 
-import { buildAssetMap, getLineage } from "./buildAssetMap";
+import {
+  buildAssetMap,
+  filterAssetMap,
+  findMatches,
+  getLeaves,
+  getLineage,
+  splitIslands,
+} from "./buildAssetMap";
 import { getProducerAttempt, getRunKey } from "./producerAttempt";
-import { packRows, splitIslands } from "./useAssetMapLayout";
+import { packRows } from "./useAssetMapLayout";
 
 const buildNode = (id: string, type: NodeResponse["type"], label = id): NodeResponse => ({ id, label, type });
 const getSortedIds = (nodes: Array<NodeResponse>) => nodes.map((node) => node.id).sort();
+const getSearchTexts = (nodeId: string) => (nodeId === "asset:2" ? ["stg_loader"] : []);
 
 // ingest (Dag) -> raw -> dbt (Dag) -> stg and audit -> [AND gate] -> mart (@asset) -> report (Dag)
 const graph: BaseGraphResponse = {
@@ -63,7 +71,9 @@ describe("buildAssetMap", () => {
   const edgeIds = map.edges.map((edge) => `${edge.source_id} > ${edge.target_id}`);
 
   it("keeps a Dag only where it consumes an asset", () => {
-    const dagIds = map.nodes.filter((node) => node.type === "dag").map((node) => node.id);
+    const dagIds = getLeaves(map.nodes)
+      .filter((node) => node.type === "dag")
+      .map((node) => node.id);
 
     // ingest only produces, and mart is the Dag of an @asset.
     expect(dagIds).toEqual(["dag:dbt", "dag:report"]);
@@ -81,18 +91,75 @@ describe("buildAssetMap", () => {
     expect(edgeIds).not.toContain("asset:1 > asset:2");
   });
 
-  it("boxes assets by group and leaves the default group unboxed", () => {
-    expect(map.groupIds).toEqual(["asset-group:ingest", "asset-group:marts"]);
-    expect(
-      map.nodes.find((node) => node.id === "asset-group:ingest")?.children?.map((node) => node.id),
-    ).toEqual(["asset:1"]);
-    expect(map.nodes.some((node) => node.id === "asset:2")).toBe(true);
+  const getChildIds = (boxId: string) =>
+    map.nodes.find((node) => node.id === boxId)?.children?.map((node) => node.id);
+
+  it("boxes assets by group", () => {
+    expect(getChildIds("asset-group:ingest")).toEqual(["asset:1"]);
+    expect(getChildIds("asset-group:marts")).toEqual(["asset:3"]);
+  });
+
+  it("boxes linked assets that have no group, with the Dag between them, under the name of one", () => {
+    expect(map.groupIds).toEqual(["asset-group:ingest", "asset-group:marts", "asset-pipeline:audit"]);
+    expect(getChildIds("asset-pipeline:audit")).toEqual(["asset:2", "asset:4", "dag:dbt"]);
+  });
+
+  it("leaves a Dag that only reads from a group outside the group", () => {
+    expect(map.nodes.map((node) => node.id)).toContain("dag:report");
+  });
+
+  it("puts a Dag inside a group when it reads from and writes to that group", () => {
+    const inner = buildAssetMap(
+      {
+        edges: [
+          { source_id: "asset:1", target_id: "dag:refine" },
+          { source_id: "dag:refine", target_id: "asset:2" },
+        ],
+        nodes: [
+          buildNode("asset:1", "asset", "bronze"),
+          buildNode("dag:refine", "dag", "refine"),
+          buildNode("asset:2", "asset", "silver"),
+        ],
+      },
+      [
+        { group: "lake", id: 1 },
+        { group: "lake", id: 2 },
+      ],
+    );
+
+    expect(inner.nodes.map((node) => node.id)).toEqual(["asset-group:lake"]);
+    expect(getSortedIds(getLeaves(inner.nodes))).toEqual(["asset:1", "asset:2", "dag:refine"]);
   });
 
   it("finds upstream and downstream of an asset without its siblings", () => {
-    const lineage = getLineage(map.edges, "asset:3");
+    const lineage = getLineage(map.edges, ["asset:3"]);
 
     expect([...lineage].sort()).toEqual(["asset:1", "asset:2", "asset:3", "dag:dbt", "dag:report"]);
+  });
+
+  it.each([
+    { expected: ["asset:4"], name: "part of an asset name, in any case", search: "AUD" },
+    { expected: ["asset:3"], name: "the name of a group", search: "marts" },
+    { expected: ["asset:2"], name: "a Dag that only produces", search: "loader" },
+    { expected: ["dag:dbt"], name: "a Dag drawn on the map", search: "dbt" },
+    { expected: [], name: "nothing", search: "missing" },
+  ])("searches by $name", ({ expected, search }) => {
+    expect(findMatches(map, search, getSearchTexts)).toEqual(expected);
+  });
+
+  it("cuts the map down to a lineage and drops what is left out of each box", () => {
+    const filtered = filterAssetMap(map, getLineage(map.edges, ["asset:3"]));
+
+    expect(getSortedIds(getLeaves(filtered.nodes))).toEqual([
+      "asset:1",
+      "asset:2",
+      "asset:3",
+      "dag:dbt",
+      "dag:report",
+    ]);
+    expect(filtered.groupIds).toEqual(map.groupIds);
+    expect(filtered.edges.some((edge) => edge.target_id === "asset:4")).toBe(false);
+    expect(filterAssetMap(map, new Set(["asset:1"])).groupIds).toEqual(["asset-group:ingest"]);
   });
 });
 

@@ -20,7 +20,7 @@ import { Flex, HStack, Text } from "@chakra-ui/react";
 import type { NodeProps, Node as NodeType } from "@xyflow/react";
 import { useTranslation } from "react-i18next";
 import { AiOutlineGroup } from "react-icons/ai";
-import { FiMaximize2, FiMinimize2 } from "react-icons/fi";
+import { FiMaximize2, FiMinimize2, FiShare2 } from "react-icons/fi";
 
 import { IconButton, RouterLink } from "src/system-components";
 
@@ -35,6 +35,7 @@ import { buildTaskInstanceUrl } from "src/utils/links";
 
 import { useAssetMapContext } from "./AssetMapContext";
 import { StorageIcon } from "./StorageIcon";
+import { isPipelineNodeId } from "./buildAssetMap";
 import type { ProducerAttempt } from "./producerAttempt";
 
 type MapNodeProps = NodeProps<NodeType<CustomNodeProps>>;
@@ -139,16 +140,22 @@ export const MapDagNode = ({ data: { height, isFiltered, isSelected, label, widt
   </NodeWrapper>
 );
 
-export const MapGroupNode = ({
-  data: { childCount, height, id, isFiltered, isOpen, label, width },
-}: MapNodeProps) => {
-  const { t: translate } = useTranslation("assets");
-  const { attemptsByGroupId, toggleGroup } = useAssetMapContext();
-  const [worstAttempt] = attemptsByGroupId.get(id) ?? [];
+export const MapGroupNode = ({ data: { height, id, isFiltered, isOpen, label, width } }: MapNodeProps) => {
+  const { t: translate } = useTranslation(["assets", "common"]);
+  const { summaryByGroupId, toggleGroup } = useAssetMapContext();
+  const { assetCount = 0, attempts = [] } = summaryByGroupId.get(id) ?? {};
+  const [worstAttempt] = attempts;
+  const isPipeline = isPipelineNodeId(id);
   const toggleLabel = translate(isOpen ? "assetMap.collapseGroup" : "assetMap.expandGroup");
-  const assetCount = (
+  const countByState = new Map<ProducerAttempt["state"], number>();
+
+  for (const attempt of attempts) {
+    countByState.set(attempt.state, (countByState.get(attempt.state) ?? 0) + 1);
+  }
+
+  const count = (
     <Text color="fg.muted" flexShrink={0} fontSize="sm">
-      {translate("assetMap.assetCount", { count: childCount ?? 0 })}
+      {translate(isPipeline ? "assetMap.linkedAssetCount" : "assetMap.assetCount", { count: assetCount })}
     </Text>
   );
 
@@ -158,6 +165,7 @@ export const MapGroupNode = ({
         bg={isOpen ? "bg.muted" : "bg"}
         borderColor={!isOpen && worstAttempt !== undefined ? `${worstAttempt.state}.solid` : "border"}
         borderRadius={8}
+        borderStyle={isPipeline ? "dashed" : "solid"}
         borderWidth={2}
         data-testid={`asset-map-group-${label}`}
         flexDirection="column"
@@ -170,33 +178,35 @@ export const MapGroupNode = ({
       >
         <HStack justifyContent="space-between">
           <HStack gap={1.5} minWidth={0}>
-            <AiOutlineGroup />
+            {isPipeline ? <FiShare2 /> : <AiOutlineGroup />}
             <Text fontWeight="bold" truncate>
               {label}
             </Text>
-            {Boolean(isOpen) ? assetCount : undefined}
+            {Boolean(isOpen) ? count : undefined}
           </HStack>
-          <IconButton
-            aria-label={toggleLabel}
-            label={toggleLabel}
-            onClick={(event) => {
-              event.stopPropagation();
-              toggleGroup(id);
-            }}
-            size="xs"
-            variant="ghost"
-          >
-            {isOpen ? <FiMinimize2 /> : <FiMaximize2 />}
-          </IconButton>
+          {toggleGroup === undefined ? undefined : (
+            <IconButton
+              aria-label={toggleLabel}
+              label={toggleLabel}
+              onClick={(event) => {
+                event.stopPropagation();
+                toggleGroup(id);
+              }}
+              size="xs"
+              variant="ghost"
+            >
+              {isOpen ? <FiMinimize2 /> : <FiMaximize2 />}
+            </IconButton>
+          )}
         </HStack>
         {Boolean(isOpen) ? undefined : (
           <HStack gap={2}>
-            {assetCount}
-            {worstAttempt === undefined ? undefined : (
-              <StateBadge fontSize="xs" py={0} state={worstAttempt.state}>
-                {attemptsByGroupId.get(id)?.length}
+            {count}
+            {[...countByState].map(([state, stateCount]) => (
+              <StateBadge fontSize="xs" key={state} py={0} state={state}>
+                {stateCount} {translate(`common:states.${state}`)}
               </StateBadge>
-            )}
+            ))}
           </HStack>
         )}
       </Flex>

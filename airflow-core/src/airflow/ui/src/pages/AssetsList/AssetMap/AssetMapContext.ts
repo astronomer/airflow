@@ -21,16 +21,22 @@ import { createContext, useContext } from "react";
 import type { ProducerAttempt } from "./producerAttempt";
 import type { AssetMapEntry } from "./useAssetMapData";
 
+export type GroupSummary = {
+  assetCount: number;
+  // The assets not updated by their latest run, worst first.
+  attempts: Array<ProducerAttempt>;
+};
+
 type AssetMapContextValue = {
-  attemptsByGroupId: Map<string, Array<ProducerAttempt>>;
   entryByNodeId: Map<string, AssetMapEntry>;
-  toggleGroup: (groupId: string) => void;
+  summaryByGroupId: Map<string, GroupSummary>;
+  // Absent while a search decides which groups are open.
+  toggleGroup?: (groupId: string) => void;
 };
 
 export const AssetMapContext = createContext<AssetMapContextValue>({
-  attemptsByGroupId: new Map(),
   entryByNodeId: new Map(),
-  toggleGroup: () => undefined,
+  summaryByGroupId: new Map(),
 });
 
 export const useAssetMapContext = () => useContext(AssetMapContext);

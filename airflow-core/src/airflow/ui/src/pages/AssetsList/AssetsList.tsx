@@ -214,31 +214,36 @@ export const AssetsList = () => {
   };
 
   const viewToggle = (
-    <HStack justifyContent="flex-end">
-      <ButtonGroupToggle
-        onChange={setView}
-        options={[
-          { dataTestId: "assets-view-list", label: translate("assetMap.list"), value: "list" },
-          { dataTestId: "assets-view-map", label: translate("assetMap.map"), value: "map" },
-        ]}
-        size="sm"
-        value={view}
-      />
-    </HStack>
+    <ButtonGroupToggle
+      onChange={setView}
+      options={[
+        { dataTestId: "assets-view-list", label: translate("assetMap.list"), value: "list" },
+        { dataTestId: "assets-view-map", label: translate("assetMap.map"), value: "map" },
+      ]}
+      size="sm"
+      value={view}
+    />
   );
 
   if (view === "map") {
     return (
       <VStack alignItems="stretch" gap={2}>
-        {viewToggle}
-        <AssetMap />
+        <HStack gap={4}>
+          <SearchBar
+            defaultValue={namePattern}
+            onChange={handleSearchChange}
+            placeholder={translate("assetMap.searchPlaceholder")}
+          />
+          {viewToggle}
+        </HStack>
+        <AssetMap search={namePattern} />
       </VStack>
     );
   }
 
   return (
     <VStack alignItems="stretch" gap={2}>
-      {viewToggle}
+      <HStack justifyContent="flex-end">{viewToggle}</HStack>
       <DataTable
         columns={columns}
         data={data?.assets ?? []}

@@ -23,54 +23,15 @@ import type { EdgeResponse, NodeResponse } from "openapi/requests/types.gen";
 import type { Direction } from "src/components/Graph/DirectionDropdown";
 import { layoutGraph } from "src/components/Graph/useGraphLayout";
 
+import { getLeaves, splitIslands } from "./buildAssetMap";
+
 type Layout = Awaited<ReturnType<typeof layoutGraph>>;
-type Island = { edges: Array<EdgeResponse>; nodes: Array<NodeResponse> };
 type Point = { x: number; y: number };
 type Size = { height: number; width: number };
 
 const GAP = 80;
 // Wider than tall, like the screen the map is read on.
 const ASPECT_RATIO = 1.8;
-
-/**
- * Split the map into the parts that share no edge and no group.
- *
- * A map of every asset is mostly separate pipelines. Laid out as one graph they stack in a
- * single column, since the layout does not pack disconnected parts once groups are nested. Each
- * island is laid out on its own instead and the results are packed into rows.
- */
-export const splitIslands = (nodes: Array<NodeResponse>, edges: Array<EdgeResponse>): Array<Island> => {
-  const topLevelIdByNodeId = new Map(
-    nodes.flatMap((node) => [node, ...(node.children ?? [])].map((member) => [member.id, node.id])),
-  );
-  const parentById = new Map(nodes.map((node) => [node.id, node.id]));
-  const findRoot = (nodeId: string) => {
-    let rootId = nodeId;
-
-    for (let parentId = parentById.get(rootId); parentId !== undefined && parentId !== rootId;) {
-      rootId = parentId;
-      parentId = parentById.get(rootId);
-    }
-
-    return rootId;
-  };
-  const getIslandId = (nodeId: string) => findRoot(topLevelIdByNodeId.get(nodeId) ?? nodeId);
-
-  for (const edge of edges) {
-    parentById.set(getIslandId(edge.source_id), getIslandId(edge.target_id));
-  }
-
-  const islands = new Map<string, Island>(nodes.map((node) => [findRoot(node.id), { edges: [], nodes: [] }]));
-
-  for (const node of nodes) {
-    islands.get(findRoot(node.id))?.nodes.push(node);
-  }
-  for (const edge of edges) {
-    islands.get(getIslandId(edge.source_id))?.edges.push(edge);
-  }
-
-  return [...islands.values()];
-};
 
 /** Place boxes left to right in rows, in the order given. */
 export const packRows = (sizes: Array<Size>): Array<Point> => {
@@ -139,9 +100,17 @@ type Props = {
 
 export const useAssetMapLayout = ({ direction, edges, nodes, openGroupIds }: Props) =>
   useQuery({
+    // A map of every asset is mostly separate pipelines. Laid out as one graph they stack in a
+    // single column, since the layout does not pack disconnected parts once groups are nested.
+    // Each island is laid out on its own instead and the results are packed into rows.
     queryFn: async (): Promise<Layout> => {
+      const islands = splitIslands(nodes, edges)
+        .map((island) => ({ island, leafCount: getLeaves(island.nodes).length }))
+        // Biggest pipelines first, so they sit at the top left where reading starts. Counted in
+        // assets and Dags, since a closed box is one node however much it holds.
+        .sort((left, right) => right.leafCount - left.leafCount);
       const layouts = await Promise.all(
-        splitIslands(nodes, edges).map((island) =>
+        islands.map(({ island }) =>
           layoutGraph({
             ...island,
             direction,
@@ -149,10 +118,7 @@ export const useAssetMapLayout = ({ direction, edges, nodes, openGroupIds }: Pro
           }),
         ),
       );
-      const sized = layouts
-        .map((layout) => ({ layout, size: getSize(layout) }))
-        // Biggest pipelines first, so they sit at the top left where reading starts.
-        .sort((left, right) => right.layout.nodes.length - left.layout.nodes.length);
+      const sized = layouts.map((layout) => ({ layout, size: getSize(layout) }));
       const offsets = packRows(sized.map(({ size }) => size));
       const shifted = sized.map(({ layout }, index) => shiftLayout(layout, offsets[index] ?? { x: 0, y: 0 }));
 

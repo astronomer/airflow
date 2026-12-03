@@ -18,10 +18,11 @@
  */
 import { useMemo, useState } from "react";
 
-import { Box, HStack, Text } from "@chakra-ui/react";
+import { Box, Button, HStack, Text } from "@chakra-ui/react";
 import { Background, Controls, MiniMap, Panel, ReactFlow } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { useTranslation } from "react-i18next";
+import { useSearchParams } from "react-router-dom";
 
 import { FitViewOnLayout } from "src/layouts/Details/Graph/components/FitViewOnLayout";
 
@@ -33,38 +34,73 @@ import { useColorMode } from "src/context/colorMode";
 import { useDefaultGraphDirection } from "src/hooks/useUserSettings";
 import { getReactFlowThemeStyle } from "src/theme";
 
-import { AssetMapContext } from "./AssetMapContext";
+import { AssetMapContext, type GroupSummary } from "./AssetMapContext";
 import { assetMapNodeTypes } from "./assetMapNodeTypes";
-import { buildAssetMap, getLineage, type AssetMapGraph } from "./buildAssetMap";
+import {
+  buildAssetMap,
+  filterAssetMap,
+  findMatches,
+  getLeaves,
+  getLineage,
+  isPipelineNodeId,
+  type AssetMapGraph,
+} from "./buildAssetMap";
 import { compareAttempts, type ProducerAttempt } from "./producerAttempt";
 import { useAssetMapData } from "./useAssetMapData";
 import { useAssetMapLayout } from "./useAssetMapLayout";
 
 const EMPTY_MAP: AssetMapGraph = { edges: [], groupIds: [], nodes: [] };
+const EXPANDED_PARAM = "expanded";
 
-const countAssets = (map: AssetMapGraph) =>
-  map.nodes.reduce((count, node) => {
-    if (node.children) {
-      return count + node.children.length;
-    }
+type Props = {
+  // Cuts the map down to the assets and Dags it finds and everything upstream and downstream.
+  readonly search: string;
+};
 
-    return node.type === "dag" ? count : count + 1;
-  }, 0);
-
-export const AssetMap = () => {
+export const AssetMap = ({ search }: Props) => {
   const { t: translate } = useTranslation("assets");
   const { colorMode = "light" } = useColorMode();
   const [direction] = useDefaultGraphDirection();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { assets, entryByNodeId, error, graph } = useAssetMapData();
 
   const [selectedId, setSelectedId] = useState<string>();
-  const [closedGroupIds, setClosedGroupIds] = useState<Array<string>>([]);
 
-  const map = useMemo(
+  const fullMap = useMemo(
     () => (graph === undefined ? EMPTY_MAP : buildAssetMap(graph, assets)),
     [assets, graph],
   );
-  const openGroupIds = map.groupIds.filter((groupId) => !closedGroupIds.includes(groupId));
+  const isSearching = search.trim() !== "";
+  const map = isSearching
+    ? filterAssetMap(
+        fullMap,
+        getLineage(
+          fullMap.edges,
+          // A Dag that only produces is not on the map, so its assets answer for its name.
+          findMatches(
+            fullMap,
+            search,
+            (nodeId) => entryByNodeId.get(nodeId)?.asset.producing_tasks.map((task) => task.dag_id) ?? [],
+          ),
+        ),
+      )
+    : fullMap;
+
+  // The map opens with every box closed: a handful of boxes with their counts, however many
+  // assets there are. A search has already cut it down to one lineage, so it is shown in full.
+  const expandedIds = searchParams.getAll(EXPANDED_PARAM);
+  const openGroupIds = isSearching
+    ? map.groupIds
+    : map.groupIds.filter((groupId) => expandedIds.includes(groupId));
+  const setExpandedIds = (groupIds: Array<string>) => {
+    searchParams.delete(EXPANDED_PARAM);
+    groupIds.forEach((groupId) => searchParams.append(EXPANDED_PARAM, groupId));
+    setSearchParams(searchParams, { replace: true });
+  };
+  const toggleGroup = (groupId: string) =>
+    setExpandedIds(
+      expandedIds.includes(groupId) ? expandedIds.filter((id) => id !== groupId) : [...expandedIds, groupId],
+    );
 
   const { data: layoutData } = useAssetMapLayout({
     direction,
@@ -73,30 +109,43 @@ export const AssetMap = () => {
     openGroupIds,
   });
 
+  const getAttempts = (nodeIds: Array<string>) =>
+    nodeIds
+      .flatMap((nodeId): Array<ProducerAttempt> => {
+        const attempt = entryByNodeId.get(nodeId)?.attempt;
+
+        return attempt === undefined ? [] : [attempt];
+      })
+      .sort(compareAttempts);
+  const leaves = getLeaves(map.nodes);
+  const assetCount = leaves.filter((node) => node.type !== "dag").length;
+  const notUpdated = getAttempts(leaves.map((node) => node.id));
+  const groupCount = map.groupIds.filter((groupId) => !isPipelineNodeId(groupId)).length;
+
   const childIdsByGroupId = new Map(
     map.nodes.flatMap((node) =>
       node.children ? [[node.id, node.children.map((child) => child.id)] as const] : [],
     ),
   );
-  const attemptsByGroupId = new Map(
-    [...childIdsByGroupId].map(([groupId, childIds]) => [
-      groupId,
-      childIds
-        .flatMap((childId): Array<ProducerAttempt> => {
-          const attempt = entryByNodeId.get(childId)?.attempt;
-
-          return attempt === undefined ? [] : [attempt];
-        })
-        .sort(compareAttempts),
-    ]),
+  const summaryByGroupId = new Map(
+    map.nodes.flatMap((node): Array<[string, GroupSummary]> =>
+      node.children
+        ? [
+            [
+              node.id,
+              {
+                assetCount: node.children.filter((child) => child.type !== "dag").length,
+                attempts: getAttempts(node.children.map((child) => child.id)),
+              },
+            ],
+          ]
+        : [],
+    ),
   );
-  const notUpdated = [...entryByNodeId.values()]
-    .flatMap((entry) => (entry.attempt === undefined ? [] : [entry.attempt]))
-    .sort(compareAttempts);
 
   // Selecting a node keeps its upstream and downstream at full strength and fades the rest. A
   // group stands in for its assets wherever the layout drew an edge to the group.
-  const lineage = selectedId === undefined ? undefined : getLineage(map.edges, selectedId);
+  const lineage = selectedId === undefined ? undefined : getLineage(map.edges, [selectedId]);
   const isInLineage = (nodeId: string) =>
     lineage === undefined ||
     lineage.has(nodeId) ||
@@ -126,11 +175,6 @@ export const AssetMap = () => {
         };
   });
 
-  const toggleGroup = (groupId: string) =>
-    setClosedGroupIds((closed) =>
-      closed.includes(groupId) ? closed.filter((id) => id !== groupId) : [...closed, groupId],
-    );
-
   if (Boolean(error)) {
     return <ErrorAlert error={error} />;
   }
@@ -143,7 +187,9 @@ export const AssetMap = () => {
       data-testid="asset-map"
       height="calc(100vh - 150px)"
     >
-      <AssetMapContext.Provider value={{ attemptsByGroupId, entryByNodeId, toggleGroup }}>
+      <AssetMapContext.Provider
+        value={{ entryByNodeId, summaryByGroupId, toggleGroup: isSearching ? undefined : toggleGroup }}
+      >
         <ReactFlow
           colorMode={colorMode}
           defaultEdgeOptions={{ zIndex: 1 }}
@@ -175,17 +221,44 @@ export const AssetMap = () => {
               borderColor="border"
               borderRadius={5}
               borderWidth={1}
+              data-testid="asset-map-summary"
               fontSize="sm"
               gap={3}
               px={3}
               py={1}
             >
-              <Text>{translate("assetMap.assetCount", { count: countAssets(map) })}</Text>
-              <Text color="fg.muted">{translate("assetMap.groupCount", { count: map.groupIds.length })}</Text>
+              {isSearching && assetCount === 0 ? (
+                <Text>{translate("assetMap.noMatch")}</Text>
+              ) : (
+                <Text>{translate("assetMap.assetCount", { count: assetCount })}</Text>
+              )}
+              {groupCount === 0 ? undefined : (
+                <Text color="fg.muted">{translate("assetMap.groupCount", { count: groupCount })}</Text>
+              )}
               {notUpdated.length === 0 ? undefined : (
                 <StateBadge fontSize="xs" py={0} state={notUpdated[0]?.state}>
                   {translate("assetMap.notUpdated", { count: notUpdated.length })}
                 </StateBadge>
+              )}
+              {isSearching || openGroupIds.length === map.groupIds.length ? undefined : (
+                <Button
+                  data-testid="asset-map-expand-all"
+                  onClick={() => setExpandedIds(map.groupIds)}
+                  size="2xs"
+                  variant="outline"
+                >
+                  {translate("assetMap.expandAll")}
+                </Button>
+              )}
+              {isSearching || openGroupIds.length === 0 ? undefined : (
+                <Button
+                  data-testid="asset-map-collapse-all"
+                  onClick={() => setExpandedIds([])}
+                  size="2xs"
+                  variant="outline"
+                >
+                  {translate("assetMap.collapseAll")}
+                </Button>
               )}
             </HStack>
           </Panel>
