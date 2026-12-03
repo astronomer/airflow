@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { VStack } from "@chakra-ui/react";
+import { HStack, VStack } from "@chakra-ui/react";
 import type { ColumnDef } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -25,7 +25,7 @@ import { useSearchParams } from "react-router-dom";
 import { useAssetServiceGetAssetsUi } from "openapi/queries";
 import type { AssetResponse } from "openapi/requests/types.gen";
 
-import { RouterLink } from "src/system-components";
+import { ButtonGroupToggle, RouterLink } from "src/system-components";
 
 import { CreateAssetEvent } from "src/pages/Asset/CreateAssetEvent";
 
@@ -42,6 +42,7 @@ import { SearchParamsKeys, type SearchParamsKeysType } from "src/constants/searc
 import { useAdvancedSearch, useAdvancedSearchArg } from "src/hooks/useAdvancedSearch";
 import { useDocumentTitle, useFiltersHandler, type FilterableSearchParamsKeys } from "src/utils";
 
+import { AssetMap } from "./AssetMap/AssetMap";
 import { DependencyPopover } from "./DependencyPopover";
 
 const assetsFilterKeys: Array<FilterableSearchParamsKeys> = [
@@ -128,6 +129,7 @@ const createColumns = (translate: TFunction): Array<ColumnDef<DataTableFeatures,
 ];
 
 const { DAG_ID, NAME_PATTERN, OFFSET }: SearchParamsKeysType = SearchParamsKeys;
+const VIEW_PARAM = "view";
 
 export const AssetsList = () => {
   const { t: translate } = useTranslation(["assets", "common"]);
@@ -135,6 +137,16 @@ export const AssetsList = () => {
   useDocumentTitle(translate("common:nav.assets"));
 
   const [searchParams, setSearchParams] = useSearchParams();
+
+  const view = searchParams.get(VIEW_PARAM) === "map" ? "map" : "list";
+  const setView = (nextView: "list" | "map") => {
+    if (nextView === "map") {
+      searchParams.set(VIEW_PARAM, nextView);
+    } else {
+      searchParams.delete(VIEW_PARAM);
+    }
+    setSearchParams(searchParams);
+  };
 
   const dagId = searchParams.get(DAG_ID);
   const namePattern = searchParams.get(NAME_PATTERN) ?? "";
@@ -201,31 +213,57 @@ export const AssetsList = () => {
     setSearchParams(searchParams);
   };
 
+  const viewToggle = (
+    <HStack justifyContent="flex-end">
+      <ButtonGroupToggle
+        onChange={setView}
+        options={[
+          { dataTestId: "assets-view-list", label: translate("assetMap.list"), value: "list" },
+          { dataTestId: "assets-view-map", label: translate("assetMap.map"), value: "map" },
+        ]}
+        size="sm"
+        value={view}
+      />
+    </HStack>
+  );
+
+  if (view === "map") {
+    return (
+      <VStack alignItems="stretch" gap={2}>
+        {viewToggle}
+        <AssetMap />
+      </VStack>
+    );
+  }
+
   return (
-    <DataTable
-      columns={columns}
-      data={data?.assets ?? []}
-      errorMessage={<ErrorAlert error={error} />}
-      filterActions={
-        <VStack alignItems="flex-start" gap={2} w="100%">
-          <SearchBar
-            advancedSearch={advancedSearch}
-            defaultValue={namePattern}
-            onChange={handleSearchChange}
-            placeholder={translate("searchPlaceholder")}
-          />
-          <FilterBar
-            configs={assetsFilterConfigs}
-            initialValues={initialValues}
-            onFiltersChange={handleFiltersChange}
-          />
-        </VStack>
-      }
-      initialState={tableURLState}
-      isLoading={isLoading}
-      modelName="common:asset"
-      onStateChange={setTableURLState}
-      total={totalEntries}
-    />
+    <VStack alignItems="stretch" gap={2}>
+      {viewToggle}
+      <DataTable
+        columns={columns}
+        data={data?.assets ?? []}
+        errorMessage={<ErrorAlert error={error} />}
+        filterActions={
+          <VStack alignItems="flex-start" gap={2} w="100%">
+            <SearchBar
+              advancedSearch={advancedSearch}
+              defaultValue={namePattern}
+              onChange={handleSearchChange}
+              placeholder={translate("searchPlaceholder")}
+            />
+            <FilterBar
+              configs={assetsFilterConfigs}
+              initialValues={initialValues}
+              onFiltersChange={handleFiltersChange}
+            />
+          </VStack>
+        }
+        initialState={tableURLState}
+        isLoading={isLoading}
+        modelName="common:asset"
+        onStateChange={setTableURLState}
+        total={totalEntries}
+      />
+    </VStack>
   );
 };

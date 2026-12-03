@@ -63,6 +63,50 @@ type LayoutProps = {
   versionNumber?: number;
 } & StructureDataResponse;
 
+export const layoutGraph = async ({
+  direction = "RIGHT",
+  edges,
+  nodes,
+  openGroupIds = [],
+}: Omit<LayoutProps, "versionNumber">) => {
+  const font = `bold 18px ${globalThis.getComputedStyle(document.body).fontFamily}`;
+
+  // 1. Format graph data to pass for elk to process
+  const graph = generateElkGraph({
+    direction,
+    edges,
+    font,
+    nodes,
+    openGroupIds,
+  });
+
+  // 2. use elk to generate the size and position of nodes and edges
+  const elk = await getElk();
+  const data = (await elk.layout(graph)) as LayoutNode;
+
+  // 3. Flatten the nodes and edges for xyflow to actually render the graph
+  const flattenedData = flattenGraph({
+    children: (data.children ?? []) as Array<LayoutNode>,
+  });
+
+  // merge & dedupe edges — O(n) via Map (first occurrence wins) rather than
+  // O(n²) findIndex. Root-level edges from ELK come first; child edges from
+  // flattenedData are skipped when the same id is already present.
+  const seenEdgeIds = new Set<string>();
+  const flatEdges = [...(data.edges ?? []), ...flattenedData.edges].filter((edge) => {
+    if (seenEdgeIds.has(edge.id)) {
+      return false;
+    }
+    seenEdgeIds.add(edge.id);
+
+    return true;
+  });
+
+  const formattedEdges = formatFlowEdges({ edges: flatEdges });
+
+  return { edges: formattedEdges, nodes: flattenedData.nodes };
+};
+
 export const useGraphLayout = ({
   direction = "RIGHT",
   edges,
@@ -71,43 +115,6 @@ export const useGraphLayout = ({
   versionNumber,
 }: LayoutProps) =>
   useQuery({
-    queryFn: async () => {
-      const font = `bold 18px ${globalThis.getComputedStyle(document.body).fontFamily}`;
-
-      // 1. Format graph data to pass for elk to process
-      const graph = generateElkGraph({
-        direction,
-        edges,
-        font,
-        nodes,
-        openGroupIds,
-      });
-
-      // 2. use elk to generate the size and position of nodes and edges
-      const elk = await getElk();
-      const data = (await elk.layout(graph)) as LayoutNode;
-
-      // 3. Flatten the nodes and edges for xyflow to actually render the graph
-      const flattenedData = flattenGraph({
-        children: (data.children ?? []) as Array<LayoutNode>,
-      });
-
-      // merge & dedupe edges — O(n) via Map (first occurrence wins) rather than
-      // O(n²) findIndex. Root-level edges from ELK come first; child edges from
-      // flattenedData are skipped when the same id is already present.
-      const seenEdgeIds = new Set<string>();
-      const flatEdges = [...(data.edges ?? []), ...flattenedData.edges].filter((edge) => {
-        if (seenEdgeIds.has(edge.id)) {
-          return false;
-        }
-        seenEdgeIds.add(edge.id);
-
-        return true;
-      });
-
-      const formattedEdges = formatFlowEdges({ edges: flatEdges });
-
-      return { edges: formattedEdges, nodes: flattenedData.nodes };
-    },
+    queryFn: () => layoutGraph({ direction, edges, nodes, openGroupIds }),
     queryKey: ["graphLayout", nodes, openGroupIds, versionNumber, edges, direction],
   });

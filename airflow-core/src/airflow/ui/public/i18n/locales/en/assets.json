@@ -5,6 +5,19 @@
   "aliases": "Aliases",
   "asset_many": "Assets",
   "asset_one": "Asset",
+  "assetMap": {
+    "assetCount_one": "{{count}} asset",
+    "assetCount_other": "{{count}} assets",
+    "collapseGroup": "Collapse group",
+    "expandGroup": "Expand group",
+    "groupCount_one": "{{count}} group",
+    "groupCount_other": "{{count}} groups",
+    "list": "List",
+    "map": "Map",
+    "noEvents": "No events yet",
+    "notUpdated_one": "{{count}} not updated by its latest run",
+    "notUpdated_other": "{{count}} not updated by their latest run"
+  },
   "assetStateStore": {
     "add": "Add Asset State Store",
     "clearAll": {
