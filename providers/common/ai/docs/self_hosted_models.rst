@@ -251,10 +251,6 @@ every one of these servers exposes), and returns the parsed JSON body, so the
 model reads the real response. The ``timeout`` extra on the connection keeps a
 server that never answers from blocking the worker.
 
-The example does not use ``HookToolset`` with ``HttpHook.run``, because the
-model could then set the request options on every call. See
-:ref:`hook-toolset-restricted`.
-
 Because the tool fixes the endpoint, the ``system_prompt`` does not need to
 tell the model where to look.
 
