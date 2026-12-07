@@ -267,6 +267,9 @@ it:
   object that is not JSON-compatible. ``HttpHook.run`` returns a ``requests.Response``,
   which the model would see as ``<Response [200]>``.
 
+To give an agent an HTTP endpoint, use :ref:`HttpToolset <howto/toolset:http>` instead of
+exposing ``HttpHook.run``.
+
 :ref:`hook-toolset-restricted` shows a hook that passes these checks: ``S3Hook`` with
 ``list_keys`` and ``read_key`` and the bucket pinned. The same toolset works in
 ``AirflowTools(...)``.

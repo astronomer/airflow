@@ -166,7 +166,8 @@ model could then send the request, with the connection's credentials, through a 
 chose. ``headers`` and ``data`` stay open too. ``HttpHook.run`` also returns a
 ``requests.Response``, which is not JSON-compatible, so the model sees only
 ``<Response [200]>`` and not the body. Do not expose ``HttpHook.run`` through
-``HookToolset``.
+``HookToolset``; use :ref:`HttpToolset <howto/toolset:http>` to give an agent an HTTP
+endpoint.
 
 Parameters
 ----------

@@ -232,28 +232,27 @@ Tool calling needs a model that supports pydantic-ai's ``tools`` capability
         Its docs note that smaller models, or ones not trained for tool use,
         may return improperly formatted tool calls.
 
-``AgentOperator`` can call an HTTP endpoint through a small toolset of your own.
-This example uses an HTTP connection named ``my_api`` -- point it at any
+``AgentOperator`` can call an HTTP endpoint through
+:ref:`HttpToolset <howto/toolset:http>`. This example uses an HTTP connection named ``my_api`` -- point it at any
 reachable HTTP endpoint that returns JSON:
 
 .. code-block:: bash
 
-    export AIRFLOW_CONN_MY_API='{"conn_type": "http", "host": "<your reachable API base URL>"}'
+    export AIRFLOW_CONN_MY_API='{"conn_type": "http", "host": "<your reachable API base URL>", "extra": {"timeout": 30}}'
 
 .. exampleinclude:: /../../ai/src/airflow/providers/common/ai/example_dags/example_agent.py
     :language: python
     :start-after: [START howto_agent_self_hosted]
     :end-before: [END howto_agent_self_hosted]
 
-The ``list_models`` tool takes no arguments. It fixes the method (``GET``) and
-the endpoint (``/v1/models``, the OpenAI-compatible model list every one of
-these servers exposes) itself, and returns the parsed JSON body, so the model
-reads the real response. See :ref:`howto/toolset:custom` for how to write a
-toolset.
+The ``list_models`` tool takes no arguments. ``HttpToolset`` fixes the method
+(``GET``) and the endpoint (``v1/models``, the OpenAI-compatible model list
+every one of these servers exposes), and returns the parsed JSON body, so the
+model reads the real response. The ``timeout`` extra on the connection keeps a
+server that never answers from blocking the worker.
 
-The example does not wrap ``HttpHook.run`` in ``HookToolset``, because the
-model could then set the headers, the body and the request options on every
-call, and it would only see the ``Response`` object, not its body. See
+The example does not use ``HookToolset`` with ``HttpHook.run``, because the
+model could then set the request options on every call. See
 :ref:`hook-toolset-restricted`.
 
 Because the tool fixes the endpoint, the ``system_prompt`` does not need to
