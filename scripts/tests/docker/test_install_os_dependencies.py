@@ -210,3 +210,94 @@ def test_dev_dependencies_rerun_on_pinned_image_removes_gdb_and_its_libpython(tm
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     assert "GOOD! System python is not installed" in result.stdout
     assert installed.read_text().split() == ["libpython-3.11"]
+
+
+UNMET_LIBSSL_SIMULATION = """\
+The following packages have unmet dependencies:
+ libcurl4t64 : Depends: libssl3t64 (>= 3.5.10) but 3.5.9-1~deb13u1+dhi3 is to be installed
+E: Unable to correct problems, you have held broken packages.
+"""
+
+RESOLVER_APT_GET_STUB = """#!/usr/bin/env bash
+echo "apt-get $*" >> "${STUB_LOG}"
+if [[ $1 == install && $2 == -s && ! -e "${APT_PREFERENCES_DIR}/airflow-hardened-fallback-libssl3t64" ]]; then
+    cat "${STUB_SIMULATION_FILE}"
+    exit 100
+fi
+exit 0
+"""
+
+RESOLVER_APT_CACHE_STUB = """#!/usr/bin/env bash
+if [[ $1 == madison ]]; then
+    echo " $2 | 3.5.9-1~deb13u1+dhi3 | http://dhi.io/deb/debian/main trixie/main amd64 Packages"
+    echo " $2 | ${STUB_DEBIAN_LIBSSL_VERSION} | http://deb.debian.org/debian-security trixie-security/main amd64 Packages"
+elif [[ $1 == show ]]; then
+    echo "Package: libssl3t64"
+    echo "Source: openssl"
+fi
+"""
+
+RESOLVER_DPKG_QUERY_STUB = """#!/usr/bin/env bash
+printf '%s\\n' "libssl3t64 openssl" "libssl-dev openssl" "openssl openssl" "curl curl"
+"""
+
+
+def _run_hardened_install(tmp_path, debian_libssl_version):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (
+        ("apt-get", RESOLVER_APT_GET_STUB),
+        ("apt-cache", RESOLVER_APT_CACHE_STUB),
+        ("dpkg-query", RESOLVER_DPKG_QUERY_STUB),
+    ):
+        stub = bin_dir / name
+        stub.write_text(body)
+        stub.chmod(0o755)
+    for tool in ("awk", "bash", "cat", "dpkg", "mkdir", "sed"):
+        (bin_dir / tool).symlink_to(shutil.which(tool))
+    functions_file = tmp_path / "functions.sh"
+    functions_file.write_text(_extract_functions(SCRIPT_PATH))
+    simulation_file = tmp_path / "simulation"
+    simulation_file.write_text(UNMET_LIBSSL_SIMULATION)
+    preferences_dir = tmp_path / "preferences.d"
+    log = tmp_path / "calls.log"
+    log.touch()
+    env = {
+        "PATH": str(bin_dir),
+        "AIRFLOW_IMAGE_FLAVOR": "hardened",
+        "APT_PREFERENCES_DIR": str(preferences_dir),
+        "STUB_LOG": str(log),
+        "STUB_SIMULATION_FILE": str(simulation_file),
+        "STUB_DEBIAN_LIBSSL_VERSION": debian_libssl_version,
+    }
+    result = subprocess.run(
+        [
+            shutil.which("bash"),
+            "-c",
+            f'set -euo pipefail; source "{functions_file}"; install_apt_packages curl',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, preferences_dir, log
+
+
+def test_hardened_install_pins_source_package_another_repository_can_satisfy(tmp_path):
+    result, preferences_dir, log = _run_hardened_install(tmp_path, debian_libssl_version="3.5.10-1~deb13u1")
+
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert (preferences_dir / "airflow-hardened-fallback-libssl3t64").read_text() == (
+        "Package: libssl3t64 libssl-dev openssl\nPin: version 3.5.10-1~deb13u1\nPin-Priority: 1000\n"
+    )
+    assert log.read_text().splitlines()[-1] == "apt-get install -y --no-install-recommends curl"
+
+
+def test_hardened_install_fails_when_no_repository_satisfies_dependency(tmp_path):
+    result, preferences_dir, log = _run_hardened_install(tmp_path, debian_libssl_version="3.5.9-1~deb13u1")
+
+    assert result.returncode != 0
+    assert "libssl3t64 (>= 3.5.10)" in result.stdout
+    assert not preferences_dir.exists()
+    assert "apt-get install -y --no-install-recommends curl" not in log.read_text().splitlines()

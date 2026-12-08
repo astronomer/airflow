@@ -312,6 +312,71 @@ function align_image_packages_with_hardened_repository() {
     fi
 }
 
+function pin_unsatisfiable_hardened_dependencies() {
+    # The live dhi.io repository is not always consistent with itself: a package can be rebuilt against
+    # a newer library than dhi.io publishes (curl needing libssl3t64 >= 3.5.10 while dhi.io carries
+    # 3.5.9, docker-hardened-images/catalog#774), and airflow-prefer-dhi then keeps apt on the
+    # unsatisfiable version. Instead of a pin per incident, simulate the install and, for each
+    # versioned dependency apt reports unmet, pin the highest version another repository offers that
+    # satisfies it - for the whole source package, so its binaries stay on one version. Everything
+    # dhi.io can satisfy still comes from dhi.io (docker-hardened-images/catalog#610).
+    local preferences_dir="${APT_PREFERENCES_DIR:-/etc/apt/preferences.d}"
+    local simulation package operator required_version candidate version source_package pin_file
+    local -a siblings
+    local pinned_any
+    while true; do
+        if simulation=$(apt-get install -s --no-install-recommends "$@" 2>&1); then
+            return 0
+        fi
+        pinned_any="false"
+        while read -r package operator required_version; do
+            pin_file="${preferences_dir}/airflow-hardened-fallback-${package}"
+            if [[ -e "${pin_file}" ]]; then
+                continue
+            fi
+            case "${operator}" in
+                ">=") operator="ge" ;;
+                "=") operator="eq" ;;
+                ">>") operator="gt" ;;
+            esac
+            version=""
+            while read -r candidate; do
+                if dpkg --compare-versions "${candidate}" "${operator}" "${required_version}"; then
+                    version="${candidate}"
+                    break
+                fi
+            done < <(apt-cache madison "${package}" | awk -F' [|] ' '$3 !~ /dhi\.io/ {print $2}')
+            if [[ -z "${version}" ]]; then
+                continue
+            fi
+            source_package=$(apt-cache show "${package}=${version}" | awk '/^Source:/ {print $2; exit}')
+            source_package="${source_package:-${package}}"
+            mapfile -t siblings < <(dpkg-query -W -f='${Package} ${source:Package}\n' 2>/dev/null \
+                | awk -v source="${source_package}" '$2 == source {print $1}')
+            if [[ " ${siblings[*]} " != *" ${package} "* ]]; then
+                siblings=("${package}" "${siblings[@]}")
+            fi
+            echo "WARNING! dhi.io cannot satisfy ${package} (${operator} ${required_version}); pinning" \
+                "${siblings[*]} to ${version} from another repository"
+            mkdir -p "${preferences_dir}"
+            printf 'Package: %s\nPin: version %s\nPin-Priority: 1000\n' \
+                "${siblings[*]}" "${version}" > "${pin_file}"
+            pinned_any="true"
+        done < <(sed -nE 's/.* Depends: ([^ ]+) \((>=|=|>>) ([^)]+)\) but .*/\1 \2 \3/p' <<< "${simulation}")
+        if [[ "${pinned_any}" == "false" ]]; then
+            echo "${simulation}"
+            return 1
+        fi
+    done
+}
+
+function install_apt_packages() {
+    if [[ "${AIRFLOW_IMAGE_FLAVOR}" == "hardened" ]]; then
+        pin_unsatisfiable_hardened_dependencies "$@"
+    fi
+    apt-get install -y --no-install-recommends "$@"
+}
+
 function refresh_ldconfig_after_dpkg() {
     # The hardened base images ship libc-bin without its dpkg trigger, so installing a shared library
     # does not refresh the ldconfig cache and ctypes.util.find_library() - which reads that cache -
@@ -440,7 +505,7 @@ function install_debian_dev_dependencies() {
     if [[ "${AIRFLOW_IMAGE_FLAVOR}" == "hardened" ]]; then
         restore_debian_base_files
     fi
-    apt-get install -y --no-install-recommends wget curl gnupg2 ca-certificates
+    install_apt_packages wget curl gnupg2 ca-certificates
     # shellcheck disable=SC2086
     export ${ADDITIONAL_DEV_APT_ENV?}
     if [[ ${DEV_APT_COMMAND} != "" ]]; then
@@ -459,13 +524,13 @@ function install_debian_dev_dependencies() {
     echo "DEBIAN CODENAME: ${debian_version}"
     echo
     # shellcheck disable=SC2086
-    apt-get install -y --no-install-recommends ${DEV_APT_DEPS}
+    install_apt_packages ${DEV_APT_DEPS}
 }
 
 function install_additional_dev_dependencies() {
     if [[ "${ADDITIONAL_DEV_APT_DEPS=}" != "" ]]; then
         # shellcheck disable=SC2086
-        apt-get install -y --no-install-recommends ${ADDITIONAL_DEV_APT_DEPS}
+        install_apt_packages ${ADDITIONAL_DEV_APT_DEPS}
     fi
 }
 
@@ -740,7 +805,7 @@ function install_debian_runtime_dependencies() {
     if [[ "${AIRFLOW_IMAGE_FLAVOR}" == "hardened" ]]; then
         restore_debian_base_files
     fi
-    apt-get install -y --no-install-recommends wget curl gnupg2 ca-certificates
+    install_apt_packages wget curl gnupg2 ca-certificates
     # shellcheck disable=SC2086
     export ${ADDITIONAL_RUNTIME_APT_ENV?}
     if [[ "${RUNTIME_APT_COMMAND}" != "" ]]; then
@@ -751,7 +816,7 @@ function install_debian_runtime_dependencies() {
     fi
     apt-get update
     # shellcheck disable=SC2086
-    apt-get install -y --no-install-recommends ${RUNTIME_APT_DEPS} ${ADDITIONAL_RUNTIME_APT_DEPS}
+    install_apt_packages ${RUNTIME_APT_DEPS} ${ADDITIONAL_RUNTIME_APT_DEPS}
     apt-get autoremove -yqq --purge
     apt-get clean
     check_no_system_python
