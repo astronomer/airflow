@@ -75,6 +75,11 @@ from airflow.dag_processing.claims import get_available_work_filter
 from airflow.dag_processing.collection import is_source_discovery_failed, update_dag_parsing_results_in_db
 from airflow.dag_processing.importer_routing import get_claiming_importer
 from airflow.dag_processing.lang_sdk_processor import LangSDKDagFileProcessorProcess
+from airflow.dag_processing.parse_result_upload import (
+    ParseResultUpload,
+    PublicationTooLargeError,
+    encode_parse_result,
+)
 from airflow.dag_processing.processor import (
     BaseDagFileProcessorProcess,
     DagFileParsingResult,
@@ -187,7 +192,7 @@ class DagFileStat:
 class PendingDagPublication:
     """A completed import retained until publication succeeds or exhausts its retries."""
 
-    body: DagParseResultBody
+    upload: ParseResultUpload
     stat: DagFileStat
     refresh_generation: int
     attempts: int = 0
@@ -862,7 +867,7 @@ class DagFileProcessorManager(LoggingMixin):
     def claim_priority_files(self) -> list[DagFileInfo]:
         """Fetch and claim files requested for priority parsing."""
         active_attempts = {process.id for process in self._processors.values()}
-        active_attempts.update(pending.body.attempt_id for pending in self._pending_publications.values())
+        active_attempts.update(pending.upload.attempt_id for pending in self._pending_publications.values())
         now = time.monotonic()
         return self.work_source.claim_priority_files(
             self._dag_bundles,
@@ -1199,7 +1204,7 @@ class DagFileProcessorManager(LoggingMixin):
             processor.id for file, processor in self._processors.items() if file.bundle_name == bundle_name
         }
         active_attempts.update(
-            pending.body.attempt_id
+            pending.upload.attempt_id
             for file, pending in self._pending_publications.items()
             if file.bundle_name == bundle_name
         )
@@ -2138,7 +2143,7 @@ class DagFileProcessorManager(LoggingMixin):
                 continue
             pending.attempts += 1
             try:
-                self.api_client.publish_parse_result(pending.body)
+                self.api_client.publish_parse_result(pending.upload)
             except DagProcessorRegistrationRetired:
                 # Every later send would be refused too; the results stay pending until the manager stops.
                 raise
@@ -2173,16 +2178,16 @@ class DagFileProcessorManager(LoggingMixin):
                         message = status_error.response.json()["detail"].get("message")
                         if isinstance(message, str):
                             detail += f": {message}"
-                    self.work_source.attempt_finished(pending.body.attempt_id)
+                    self.work_source.attempt_finished(pending.upload.attempt_id)
                     self._dispatch_sequence += 1
                     try:
                         self._pending_publications[file] = self._build_rejection_report(
                             file,
                             attempt_id=uuid7(),
                             dispatch_sequence=self._dispatch_sequence,
-                            bundle_version=pending.body.bundle_version,
-                            bundle_revision=pending.body.bundle_revision,
-                            parse_duration=pending.body.parse_duration,
+                            bundle_version=pending.upload.bundle_version,
+                            bundle_revision=pending.upload.bundle_revision,
+                            parse_duration=pending.upload.parse_duration,
                             stat=pending.stat,
                             refresh_generation=pending.refresh_generation,
                             reason=f"the API server rejected it ({detail})",
@@ -2198,7 +2203,7 @@ class DagFileProcessorManager(LoggingMixin):
                 self._record_failed_publication(file, pending.stat)
             else:
                 self._file_stats[file] = pending.stat
-            self.work_source.attempt_finished(pending.body.attempt_id)
+            self.work_source.attempt_finished(pending.upload.attempt_id)
             del self._pending_publications[file]
 
     def _build_pending_publication(
@@ -2215,11 +2220,15 @@ class DagFileProcessorManager(LoggingMixin):
             )
             reason = f"it is not a valid Dag publication ({details})"
         else:
-            if len(body.model_dump_json().encode()) <= MAX_PUBLICATION_BYTES:
+            accepts_gzip = self.api_client is not None and self.api_client.accepts_gzip_requests
+            try:
+                upload = encode_parse_result(body, compress=accepts_gzip)
+            except PublicationTooLargeError:
+                reason = f"it exceeds the {MAX_PUBLICATION_BYTES // (1024 * 1024)} MiB publication limit"
+            else:
                 return PendingDagPublication(
-                    body=body, stat=stat, refresh_generation=source.refresh_generation
+                    upload=upload, stat=stat, refresh_generation=source.refresh_generation
                 )
-            reason = f"it exceeds the {MAX_PUBLICATION_BYTES // (1024 * 1024)} MiB publication limit"
         self.work_source.attempt_finished(proc.id)
         self._dispatch_sequence += 1
         return self._build_rejection_report(
@@ -2252,21 +2261,22 @@ class DagFileProcessorManager(LoggingMixin):
             reason = reason[:_MAX_REJECTION_REASON_LENGTH] + "..."
         relative_fileloc = str(file.rel_path)
         import_errors = {relative_fileloc: f"The parsing result was not published: {reason}."}
+        body = DagParseResultBody(
+            attempt_id=attempt_id,
+            dispatch_sequence=dispatch_sequence,
+            bundle_name=file.bundle_name,
+            relative_fileloc=relative_fileloc,
+            bundle_version=bundle_version,
+            bundle_revision=bundle_revision,
+            parse_duration=parse_duration,
+            serialized_dags=[],
+            source_codes=[],
+            dag_source_indexes={},
+            import_errors=import_errors,
+            result_unavailable=True,
+        )
         return PendingDagPublication(
-            body=DagParseResultBody(
-                attempt_id=attempt_id,
-                dispatch_sequence=dispatch_sequence,
-                bundle_name=file.bundle_name,
-                relative_fileloc=relative_fileloc,
-                bundle_version=bundle_version,
-                bundle_revision=bundle_revision,
-                parse_duration=parse_duration,
-                serialized_dags=[],
-                source_codes=[],
-                dag_source_indexes={},
-                import_errors=import_errors,
-                result_unavailable=True,
-            ),
+            upload=encode_parse_result(body, compress=False),
             stat=attrs.evolve(stat, num_dags=0, import_errors=len(import_errors)),
             refresh_generation=refresh_generation,
             is_rejection_report=True,

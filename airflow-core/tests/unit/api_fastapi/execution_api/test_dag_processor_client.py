@@ -52,6 +52,7 @@ from airflow.dag_processing.api_client import (
 from airflow.dag_processing.api_requested_work import ExecutionAPIWorkSource
 from airflow.dag_processing.bundles.local import LocalDagBundle
 from airflow.dag_processing.manager import DagFileProcessorManager
+from airflow.dag_processing.parse_result_upload import GZIP_THRESHOLD_BYTES, encode_parse_result
 from airflow.jobs.job import Job
 from airflow.models.callback import DagProcessorCallback
 from airflow.models.dag import DagModel
@@ -61,8 +62,9 @@ from airflow.models.dagbundle import DagBundleModel
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.team import Team
 from airflow.models.variable import Variable
-from airflow.sdk import Variable as SDKVariable
+from airflow.sdk import DAG as SDKDAG, Variable as SDKVariable
 from airflow.sdk.api.client import Client
+from airflow.serialization.serialized_objects import LazyDeserializedDAG
 
 from tests_common.test_utils.config import conf_vars
 from tests_common.test_utils.db import (
@@ -258,6 +260,56 @@ class LostAcknowledgmentTransport(httpx2.BaseTransport):
         self.transport.close()
 
 
+class RecordingTransport(LostAcknowledgmentTransport):
+    def __init__(self, *paths):
+        super().__init__(*paths)
+        self.sent = []
+
+    def handle_request(self, request):
+        self.sent.append((request.url.path, request.headers.get("Content-Encoding"), len(request.content)))
+        return super().handle_request(request)
+
+
+def test_compressed_publication_survives_a_lost_acknowledgment_over_http(api_url, provision_token, session):
+    transport = RecordingTransport("/parse-results")
+    session.merge(DagBundleModel(name="bundle-a"))
+    session.commit()
+    dag = SDKDAG("large_published", schedule=None, doc_md="x" * GZIP_THRESHOLD_BYTES * 4)
+    dag.fileloc = "/worker/large.py"
+    dag.relative_fileloc = "large.py"
+    body = DagParseResultBody(
+        attempt_id=uuid7(),
+        dispatch_sequence=1,
+        bundle_name="bundle-a",
+        relative_fileloc="large.py",
+        parse_duration=0.1,
+        serialized_dags=[LazyDeserializedDAG.from_dag(dag).data],
+        source_codes=[{"source_code": "# large", "language": "python"}],
+        dag_source_indexes={dag.dag_id: 0},
+    )
+    with DagProcessorAPIClient(
+        base_url=api_url, token_file=provision_token(), hostname="processor-1", transport=transport
+    ) as processor:
+        processor.register_job()
+        assert not processor.accepts_gzip_requests
+        processor.get_bundles()
+        assert processor.accepts_gzip_requests
+        upload = encode_parse_result(body, compress=processor.accepts_gzip_requests)
+        assert upload.gzipped
+
+        with pytest.raises(httpx2.ReadError):
+            processor.publish_parse_result(upload)
+        receipt = processor.publish_parse_result(upload)
+
+    assert receipt.attempt_id == body.attempt_id
+    publications = [sent for sent in transport.sent if sent[0].endswith("/parse-results")]
+    assert publications == [(publications[0][0], "gzip", len(upload.content))] * 2
+    assert len(upload.content) * 10 < len(upload.get_json())
+    stored = session.scalar(select(SerializedDagModel).where(SerializedDagModel.dag_id == dag.dag_id))
+    assert stored.dag.doc_md == dag.doc_md
+    assert session.scalar(select(DagProcessorPublicationReceipt)).accepted_at == receipt.accepted_at
+
+
 @pytest.mark.parametrize("kind", ["callbacks", "priority"])
 def test_finite_processor_resolves_lost_claim_before_exit(
     api_url, api_requests, provision_token, session, tmp_path, kind
@@ -340,15 +392,18 @@ def test_lost_registration_and_completion_responses_over_http(api_url, provision
             with pytest.raises(httpx2.HTTPStatusError) as publication_error:
                 processor.post(f"jobs/{job_id}/parse-results", json={})
             assert publication_error.value.response.status_code == 403
-        body = DagParseResultBody(
-            attempt_id=uuid7(),
-            dispatch_sequence=1,
-            bundle_name="bundle-a",
-            relative_fileloc="dag.py",
-            parse_duration=0.1,
-            serialized_dags=[],
-            source_codes=[],
-            dag_source_indexes={},
+        body = encode_parse_result(
+            DagParseResultBody(
+                attempt_id=uuid7(),
+                dispatch_sequence=1,
+                bundle_name="bundle-a",
+                relative_fileloc="dag.py",
+                parse_duration=0.1,
+                serialized_dags=[],
+                source_codes=[],
+                dag_source_indexes={},
+            ),
+            compress=False,
         )
         with pytest.raises(httpx2.ReadError):
             processor.publish_parse_result(body)

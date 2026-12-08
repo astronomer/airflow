@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import zlib
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 from uuid import UUID
@@ -88,8 +89,58 @@ if TYPE_CHECKING:
     from airflow.utils.sqlalchemy import Select
 
 
+ACCEPTED_REQUEST_ENCODINGS = "gzip"
+"""Advertised in ``Accept-Encoding`` response headers (RFC 7694) so processors know to compress."""
+
+
+def _get_max_gzip_bytes() -> int:
+    """
+    Bound the bytes sent for a gzip body whose decoded size is within the publication limit.
+
+    Incompressible input grows under deflate by under 0.1% plus a fixed header, so this admits a valid
+    near-limit result while the decoded size remains the real limit.
+    """
+    return MAX_PUBLICATION_BYTES + MAX_PUBLICATION_BYTES // 1024 + 1024
+
+
+class _GzipBodyDecoder:
+    """Decode a gzip body chunk by chunk, keeping only decoded bytes, up to the publication limit."""
+
+    def __init__(self, too_large: HTTPException) -> None:
+        self._decompressor = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+        self._too_large = too_large
+        self.body = bytearray()
+
+    def feed(self, chunk: bytes) -> None:
+        while chunk:
+            if self._decompressor.eof:
+                raise _invalid_gzip()
+            try:
+                # One byte past the limit is enough to know the body is too large.
+                self.body += self._decompressor.decompress(chunk, MAX_PUBLICATION_BYTES - len(self.body) + 1)
+            except zlib.error as error:
+                raise _invalid_gzip() from error
+            if len(self.body) > MAX_PUBLICATION_BYTES:
+                raise self._too_large
+            chunk = self._decompressor.unconsumed_tail or self._decompressor.unused_data
+
+    def finish(self) -> bytes:
+        if not self._decompressor.eof:
+            raise _invalid_gzip()
+        return bytes(self.body)
+
+
+def _invalid_gzip() -> HTTPException:
+    return HTTPException(status.HTTP_400_BAD_REQUEST, detail="The request body is not a single gzip member")
+
+
 class DagParsingRoute(ExecutionAPIRoute):
-    """Refuse request bodies over the publication limit before they are read into memory."""
+    """
+    Refuse request bodies over the publication limit before they are read into memory.
+
+    A gzip-encoded body is decoded while it is read. The limit applies to its decoded size, and the bytes
+    sent may exceed it only by deflate's overhead on incompressible input.
+    """
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
@@ -99,20 +150,47 @@ class DagParsingRoute(ExecutionAPIRoute):
                 status.HTTP_413_CONTENT_TOO_LARGE,
                 detail=f"Request body exceeds {MAX_PUBLICATION_BYTES // (1024 * 1024)} MiB",
             )
+            encoding = request.headers.get("content-encoding", "identity").strip().lower()
+            if encoding not in ("identity", "gzip"):
+                raise HTTPException(
+                    status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                    detail=f"Unsupported Content-Encoding {encoding!r}",
+                    headers={"Accept-Encoding": ACCEPTED_REQUEST_ENCODINGS},
+                )
+            max_sent = _get_max_gzip_bytes() if encoding == "gzip" else MAX_PUBLICATION_BYTES
             declared = request.headers.get("content-length", "")
-            if declared.isdigit() and int(declared) > MAX_PUBLICATION_BYTES:
+            if declared.isdigit() and int(declared) > max_sent:
                 raise too_large
+            decoder = _GzipBodyDecoder(too_large) if encoding == "gzip" else None
             body = bytearray()
+            sent = 0
             try:
                 async for chunk in request.stream():
-                    body += chunk
-                    if len(body) > MAX_PUBLICATION_BYTES:
+                    sent += len(chunk)
+                    if sent > max_sent:
                         raise too_large
+                    if decoder is not None:
+                        decoder.feed(chunk)
+                    else:
+                        body += chunk
             except ClientDisconnect as error:
                 # FastAPI reports a body it could not read as a bad request rather than a server error.
                 raise HTTPException(
                     status.HTTP_400_BAD_REQUEST, detail="The client disconnected while sending the body"
                 ) from error
+            if decoder is None:
+                content, scope = bytes(body), request.scope
+            else:
+                content = decoder.finish()
+                # The handler reads the decoded body, which these headers no longer describe.
+                scope = {
+                    **request.scope,
+                    "headers": [
+                        (name, value)
+                        for name, value in request.scope["headers"]
+                        if name.lower() not in (b"content-encoding", b"content-length")
+                    ],
+                }
             replayed = False
 
             async def receive() -> Message:
@@ -120,9 +198,11 @@ class DagParsingRoute(ExecutionAPIRoute):
                 if replayed:
                     return await request.receive()
                 replayed = True
-                return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return {"type": "http.request", "body": content, "more_body": False}
 
-            return await handler(Request(request.scope, receive))
+            response = await handler(Request(scope, receive))
+            response.headers["Accept-Encoding"] = ACCEPTED_REQUEST_ENCODINGS
+            return response
 
         return handle_bounded_request
 

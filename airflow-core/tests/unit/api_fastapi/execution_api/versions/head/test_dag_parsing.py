@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -513,6 +514,91 @@ def test_rejects_a_body_over_the_limit_before_reading_it(client, session, job, b
     )
     assert response.status_code == 413, response.json()
     assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+
+
+def post_gzip(client, job, body, *, content=None, chunked=False, level=1):
+    content = content if content is not None else gzip.compress(json.dumps(body).encode(), level, mtime=0)
+    return client.post(
+        f"/execution/jobs/{job.id}/parse-results",
+        content=iter([content[: len(content) // 2], content[len(content) // 2 :]]) if chunked else content,
+        headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+    )
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
+def test_gzip_publication_has_the_receipt_of_its_plain_json(client, session, job, body, chunked):
+    compressed = post_gzip(client, job, body, chunked=chunked)
+    assert compressed.status_code == 200, compressed.json()
+    assert compressed.headers["Accept-Encoding"] == "gzip"
+    assert session.scalar(select(SerializedDagModel)).dag_id == "published"
+
+    replay = client.post(f"/execution/jobs/{job.id}/parse-results", json=body)
+    assert replay.json() == compressed.json()
+    assert replay.headers["Accept-Encoding"] == "gzip"
+
+    body["parse_duration"] = 0.75
+    changed = post_gzip(client, job, body)
+    assert changed.status_code == 409
+    assert changed.json()["detail"] == {"reason": "publication_conflict"}
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
+def test_gzip_limit_applies_to_the_decoded_body(client, session, job, body, chunked):
+    decoded_size = len(json.dumps(body).encode())
+    with mock.patch(
+        "airflow.api_fastapi.execution_api.routes.dag_parsing.MAX_PUBLICATION_BYTES", decoded_size - 1
+    ):
+        response = post_gzip(client, job, body, chunked=chunked)
+    assert response.status_code == 413, response.json()
+    assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+
+
+def test_gzip_may_exceed_the_limit_on_the_wire_for_a_body_within_it(client, job, body):
+    # Stored deflate blocks model input gzip cannot shrink: the body sent is larger than the body decoded.
+    plain = json.dumps(body).encode()
+    stored = gzip.compress(plain, 0, mtime=0)
+    assert len(stored) > len(plain)
+    with mock.patch("airflow.api_fastapi.execution_api.routes.dag_parsing.MAX_PUBLICATION_BYTES", len(plain)):
+        response = post_gzip(client, job, body, content=stored)
+    assert response.status_code == 200, response.json()
+
+
+@mock.patch(
+    "airflow.api_fastapi.execution_api.routes.dag_parsing._get_max_gzip_bytes",
+    autospec=True,
+    return_value=100,
+)
+@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
+def test_gzip_body_over_the_wire_bound_is_refused_before_it_is_decoded(bound, client, session, job, chunked):
+    response = post_gzip(client, job, {}, content=b"\0" * 101, chunked=chunked)
+    assert response.status_code == 413, response.json()
+    assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        pytest.param(lambda packed: packed[:-4], id="truncated"),
+        pytest.param(lambda packed: packed + packed, id="second-member"),
+        pytest.param(lambda packed: packed + b"\0", id="trailing-byte"),
+        pytest.param(lambda packed: b"{" + packed, id="not-gzip"),
+    ],
+)
+def test_malformed_gzip_is_a_bad_request(client, session, job, body, corrupt):
+    packed = gzip.compress(json.dumps(body).encode(), mtime=0)
+    response = post_gzip(client, job, body, content=corrupt(packed))
+    assert response.status_code == 400, response.json()
+    assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+
+
+def test_unsupported_content_encoding_names_the_accepted_one(client, job, body):
+    response = client.post(
+        f"/execution/jobs/{job.id}/parse-results",
+        content=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Content-Encoding": "br"},
+    )
+    assert response.status_code == 415, response.json()
+    assert response.headers["Accept-Encoding"] == "gzip"
 
 
 def test_client_disconnect_during_the_body_is_a_bad_request():

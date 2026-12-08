@@ -170,9 +170,9 @@ def test_parsing_loop_publishes_through_the_api_without_database_calls(
     )
     published = []
 
-    def publish_parse_result(body):
-        published.append(body)
-        return DagParseResultResponse(attempt_id=body.attempt_id, accepted_at=timezone.utcnow())
+    def publish_parse_result(upload):
+        published.append(upload.decode())
+        return DagParseResultResponse(attempt_id=upload.attempt_id, accepted_at=timezone.utcnow())
 
     client.publish_parse_result.side_effect = publish_parse_result
     # run() sets this for the whole process; monkeypatch restores the previous value on teardown.

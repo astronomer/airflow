@@ -24,11 +24,11 @@ from unittest import mock
 import pytest
 from uuid6 import uuid7
 
-from airflow.api_fastapi.execution_api.datamodels.dag_parsing import DagParseResultBody
 from airflow.callbacks.callback_requests import DagCallbackRequest
 from airflow.dag_processing.api_client import DagProcessorAPIClient
 from airflow.dag_processing.bundles.base import BaseDagBundle
 from airflow.dag_processing.manager import DagFileInfo, DagFileProcessorManager, PendingDagPublication
+from airflow.dag_processing.parse_result_upload import ParseResultUpload
 from airflow.dag_processing.processor import DagFileProcessorProcess
 from airflow.dag_processing.requested_work import DatabaseRequestedWorkSource, RequestedWorkSource
 
@@ -97,8 +97,8 @@ def test_manager_uses_injected_source_with_dispatch_context():
     processor.id = uuid7()
     manager._processors[file] = processor
     pending = mock.create_autospec(PendingDagPublication, instance=True)
-    pending.body = mock.create_autospec(DagParseResultBody, instance=True)
-    pending.body.attempt_id = uuid7()
+    pending.upload = mock.create_autospec(ParseResultUpload, instance=True)
+    pending.upload.attempt_id = uuid7()
     manager._pending_publications[file] = pending
 
     assert manager.claim_priority_files() is source.claim_priority_files.return_value
@@ -108,7 +108,7 @@ def test_manager_uses_injected_source_with_dispatch_context():
         bundles,
         capacity=3,
         unavailable_bundles={"refreshing", "uninitialized"},
-        active_attempts={processor.id, pending.body.attempt_id},
+        active_attempts={processor.id, pending.upload.attempt_id},
         inventory_sequence=8,
     )
     source.fetch_callbacks.assert_called_once_with([], limit=5)

@@ -37,6 +37,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from socket import socket, socketpair
+from typing import Any
 from unittest import mock
 from unittest.mock import MagicMock
 from uuid import UUID
@@ -88,6 +89,11 @@ from airflow.dag_processing.manager import (
     PendingBundleInventory,
     PendingDagPublication,
     _compute_retry_delay,
+)
+from airflow.dag_processing.parse_result_upload import (
+    GZIP_THRESHOLD_BYTES,
+    ParseResultUpload,
+    encode_parse_result,
 )
 from airflow.dag_processing.processor import (
     DagFileParseRequest,
@@ -6653,7 +6659,7 @@ class TestDagFileProcessorManager:
             manager.handle_parsing_result(file, proc, session=session)
             client.publish_parse_result.assert_not_called()
             manager._publish_pending_results()
-            body = client.publish_parse_result.call_args.args[0]
+            body = client.publish_parse_result.call_args.args[0].decode()
             assert body.attempt_id == proc.id
             assert body.dispatch_sequence == proc.dispatch_sequence == 1
             assert body.bundle_version == "v1"
@@ -6690,7 +6696,7 @@ class TestDagFileProcessorManager:
             read_end.close()
             proc.close()
 
-        report = client.publish_parse_result.call_args.args[0]
+        report = client.publish_parse_result.call_args.args[0].decode()
         assert report.serialized_dags == []
         assert (report.bundle_version, report.bundle_revision) == ("v1", revision)
         assert report.import_errors == {
@@ -8445,10 +8451,10 @@ def test_oversized_inventory_releases_unassigned_priority_capacity(
                     process.id = attempt_id
                     manager._processors[active_file] = process
                 else:
-                    pending_body = mock.create_autospec(DagParseResultBody, instance=True)
-                    pending_body.attempt_id = attempt_id
+                    pending_upload = mock.create_autospec(ParseResultUpload, instance=True)
+                    pending_upload.attempt_id = attempt_id
                     manager._pending_publications[active_file] = PendingDagPublication(
-                        body=pending_body, stat=DagFileStat(), refresh_generation=1
+                        upload=pending_upload, stat=DagFileStat(), refresh_generation=1
                     )
     get_api_work_source(manager)._priority_claims.update(retained_claims)
     client.claim_work.side_effect = [[rejected_work], [ready_work]]
@@ -8693,10 +8699,10 @@ def test_priority_request_waits_for_its_own_refreshed_import(create, tmp_path, p
     )
     known_files = {bundle.name: {file}}
     if older_outcome == "published":
-        body = mock.create_autospec(DagParseResultBody, instance=True)
-        body.attempt_id = old.id
+        upload = mock.create_autospec(ParseResultUpload, instance=True)
+        upload.attempt_id = old.id
         manager._pending_publications[file] = PendingDagPublication(
-            body=body, stat=DagFileStat(), refresh_generation=0
+            upload=upload, stat=DagFileStat(), refresh_generation=0
         )
     else:
         manager._processors[file] = old
@@ -8714,7 +8720,7 @@ def test_priority_request_waits_for_its_own_refreshed_import(create, tmp_path, p
         manager._publish_pending_results()
     else:
         manager._kill_timed_out_processors()
-        assert manager._pending_publications[file].body.attempt_id == old.id
+        assert manager._pending_publications[file].upload.attempt_id == old.id
         assert manager._pending_publications[file].is_rejection_report
         assert not get_api_work_source(manager)._pending_work_acks
         manager._publish_pending_results()
@@ -8860,7 +8866,7 @@ def test_child_exit_keeps_priority_claim_until_publication_completes():
 
     proc.close.assert_called_once_with()
     assert not manager._processors
-    assert manager._pending_publications[file].body.attempt_id == proc.id
+    assert manager._pending_publications[file].upload.attempt_id == proc.id
     assert get_api_work_source(manager)._priority_claims[work.id, work.claim_id].attempt_id == proc.id
     client.acknowledge_work.assert_not_called()
 
@@ -8881,9 +8887,11 @@ def test_publication_outcome_acknowledges_priority_claims(status_code):
     file = _get_file_infos(["a.py"])[0]
     work = _claim_priority_parse(manager, file)
     manager._pending_publications[file] = PendingDagPublication(
-        body=mock.create_autospec(DagParseResultBody, instance=True), stat=DagFileStat(), refresh_generation=0
+        upload=mock.create_autospec(ParseResultUpload, instance=True),
+        stat=DagFileStat(),
+        refresh_generation=0,
     )
-    manager._pending_publications[file].body.attempt_id = (
+    manager._pending_publications[file].upload.attempt_id = (
         get_api_work_source(manager)._priority_claims[work.id, work.claim_id].attempt_id
     )
     if status_code:
@@ -8904,9 +8912,11 @@ def test_publication_for_a_changed_source_refreshes_and_reparses():
     file = _get_file_infos(["a.py"])[0]
     work = _claim_priority_parse(manager, file)
     manager._pending_publications[file] = PendingDagPublication(
-        body=mock.create_autospec(DagParseResultBody, instance=True), stat=DagFileStat(), refresh_generation=0
+        upload=mock.create_autospec(ParseResultUpload, instance=True),
+        stat=DagFileStat(),
+        refresh_generation=0,
     )
-    manager._pending_publications[file].body.attempt_id = (
+    manager._pending_publications[file].upload.attempt_id = (
         get_api_work_source(manager)._priority_claims[work.id, work.claim_id].attempt_id
     )
     response = httpx2.Response(
@@ -8932,10 +8942,10 @@ def test_rejected_inventory_releases_priority_attempt_discarded_after_source_cha
     manager = create_manager(max_runs=1, api_client=client, parallelism=1)
     file = _get_file_infos(["a.py"])[0]
     work = _claim_priority_parse(manager, file)
-    body = mock.create_autospec(DagParseResultBody, instance=True)
-    body.attempt_id = get_api_work_source(manager)._priority_claims[work.id, work.claim_id].attempt_id
+    upload = mock.create_autospec(ParseResultUpload, instance=True)
+    upload.attempt_id = get_api_work_source(manager)._priority_claims[work.id, work.claim_id].attempt_id
     manager._pending_publications[file] = PendingDagPublication(
-        body=body, stat=DagFileStat(), refresh_generation=0
+        upload=upload, stat=DagFileStat(), refresh_generation=0
     )
     client.publish_parse_result.side_effect = make_status_error(409, "source_changed")
 
@@ -9012,10 +9022,10 @@ def test_parse_outcome_controls_priority_claim_acknowledgment(build_parse_result
     if outcome in ("no_result", "request_failed"):
         pending = manager._pending_publications[file]
         assert pending.is_rejection_report
-        assert pending.body.attempt_id == proc.id
-        assert pending.body.dispatch_sequence == proc.dispatch_sequence
+        assert pending.upload.attempt_id == proc.id
+        assert pending.upload.dispatch_sequence == proc.dispatch_sequence
         manager._publish_pending_results()
-        client.publish_parse_result.assert_called_once_with(pending.body)
+        client.publish_parse_result.assert_called_once_with(pending.upload)
         assert not manager._pending_publications
         assert source._pending_work_acks == [("priority", work)]
         assert not source._priority_claims
@@ -9052,10 +9062,10 @@ def test_timed_out_parse_retains_priority_claim_until_publication(had_callbacks)
     else:
         pending = manager._pending_publications[file]
         assert pending.is_rejection_report
-        assert pending.body.attempt_id == processor.id
-        assert pending.body.dispatch_sequence == processor.dispatch_sequence
+        assert pending.upload.attempt_id == processor.id
+        assert pending.upload.dispatch_sequence == processor.dispatch_sequence
         manager._publish_pending_results()
-        client.publish_parse_result.assert_called_once_with(pending.body)
+        client.publish_parse_result.assert_called_once_with(pending.upload)
         assert not manager._pending_publications
         assert source._pending_work_acks == [("priority", work)]
         assert not source._priority_claims
@@ -9104,23 +9114,26 @@ def test_unpreparable_callback_is_retried_with_backoff_until_the_job_heartbeat_t
 
 
 def _make_pending_publication(
-    file: DagFileInfo, *, attempt_id: UUID | None = None, import_errors: dict[str, str] | None = None
+    file: DagFileInfo, *, attempt_id: UUID | None = None, **fields: Any
 ) -> PendingDagPublication:
     dag = SdkDAG(f"dag_in_{file.rel_path.stem}", schedule=None)
     dag.fileloc = f"/worker/{file.rel_path}"
     dag.relative_fileloc = str(file.rel_path)
+    body = DagParseResultBody(
+        **{
+            "attempt_id": attempt_id or uuid7(),
+            "dispatch_sequence": 1,
+            "bundle_name": file.bundle_name,
+            "relative_fileloc": str(file.rel_path),
+            "parse_duration": 0.1,
+            "serialized_dags": [LazyDeserializedDAG.from_dag(dag).data],
+            "source_codes": [ParseSourceCode(source_code="# source", language="python")],
+            "dag_source_indexes": {dag.dag_id: 0},
+            **fields,
+        }
+    )
     return PendingDagPublication(
-        body=DagParseResultBody(
-            attempt_id=attempt_id or uuid7(),
-            dispatch_sequence=1,
-            bundle_name=file.bundle_name,
-            relative_fileloc=str(file.rel_path),
-            parse_duration=0.1,
-            serialized_dags=[LazyDeserializedDAG.from_dag(dag).data],
-            source_codes=[ParseSourceCode(source_code="# source", language="python")],
-            dag_source_indexes={dag.dag_id: 0},
-            import_errors=import_errors or {},
-        ),
+        upload=encode_parse_result(body, compress=False),
         stat=DagFileStat(num_dags=1, run_count=1, last_finish_time=timezone.utcnow()),
         refresh_generation=0,
     )
@@ -9173,8 +9186,8 @@ def test_result_the_api_refuses_is_replaced_by_an_import_error(error, message):
 
     manager._publish_pending_results()
 
-    report = client.publish_parse_result.call_args_list[1].args[0]
-    assert report.attempt_id != original.body.attempt_id
+    report = client.publish_parse_result.call_args_list[1].args[0].decode()
+    assert report.attempt_id != original.upload.attempt_id
     assert report.dispatch_sequence == 8
     assert report.serialized_dags == []
     assert report.source_codes == []
@@ -9205,7 +9218,7 @@ def test_server_failure_after_publication_retries_preserves_previous_result():
 
     manager._publish_pending_results()
 
-    client.publish_parse_result.assert_called_once_with(pending.body)
+    client.publish_parse_result.assert_called_once_with(pending.upload)
     assert not manager._pending_publications
     assert manager._file_stats[file].num_dags == previous.num_dags
     assert manager._file_stats[file].last_finish_time == previous.last_finish_time
@@ -9269,11 +9282,10 @@ def test_transient_publication_retries_preserve_identity_until_terminal_outcome(
     file = _get_file_infos(["a.py"])[0]
     previous = DagFileStat(num_dags=2, last_finish_time=DEFAULT_DATE)
     manager._file_stats[file] = previous
-    pending = _make_pending_publication(file)
-    pending.body.dispatch_sequence = manager._dispatch_sequence
-    pending.body.bundle_version = "v1"
-    pending.body.bundle_revision = uuid7()
-    original_body = pending.body.model_dump_json()
+    pending = _make_pending_publication(
+        file, dispatch_sequence=manager._dispatch_sequence, bundle_version="v1", bundle_revision=uuid7()
+    )
+    original_content = pending.upload.content
     manager._pending_publications[file] = pending
 
     for now, expected_sends, retry_at in [(100, 1, 102), (101, 1, 102), (102, 2, 104), (103, 2, 104)]:
@@ -9289,8 +9301,8 @@ def test_transient_publication_retries_preserve_identity_until_terminal_outcome(
     manager._publish_pending_results()
 
     assert client.publish_parse_result.call_count == 3
-    assert all(call.args[0] is pending.body for call in client.publish_parse_result.call_args_list)
-    assert pending.body.model_dump_json() == original_body
+    assert all(call.args[0] is pending.upload for call in client.publish_parse_result.call_args_list)
+    assert pending.upload.content is original_content
     assert manager._dispatch_sequence == 7
     assert not manager._pending_publications
     if recovers:
@@ -9309,25 +9321,24 @@ def test_rejection_report_discards_oversized_parse_metadata(oversized_field):
     client.publish_parse_result.side_effect = [make_status_error(413), None]
     manager = create_manager(max_runs=1, api_client=client)
     file = _get_file_infos(["a.py"])[0]
-    original = _make_pending_publication(file)
-    original.body.bundle_version = "v1"
-    original.body.bundle_revision = uuid7()
     oversized = {
         "import_errors": {"a.py/member.py": "é" * limit},
         "version_data": {"metadata": "é" * limit},
         "parsed_definitions": ["a.py/member.py"] * limit,
     }
-    setattr(original.body, oversized_field, oversized[oversized_field])
-    assert len(original.body.model_dump_json().encode()) > limit
+    original = _make_pending_publication(
+        file, bundle_version="v1", bundle_revision=uuid7(), **{oversized_field: oversized[oversized_field]}
+    )
+    assert len(original.upload.get_json()) > limit
     manager._pending_publications[file] = original
 
     manager._publish_pending_results()
 
-    report = client.publish_parse_result.call_args_list[1].args[0]
-    assert len(report.model_dump_json().encode()) < limit
-    assert DagParseResultBody.model_validate_json(report.model_dump_json()) == report
-    assert report.bundle_version == original.body.bundle_version
-    assert report.bundle_revision == original.body.bundle_revision
+    upload = client.publish_parse_result.call_args_list[1].args[0]
+    assert len(upload.get_json()) < limit
+    report = upload.decode()
+    assert report.bundle_version == original.upload.bundle_version
+    assert report.bundle_revision == original.upload.bundle_revision
     assert report.version_data is None
     assert report.parsed_definitions == []
     assert list(report.import_errors) == ["a.py"]
@@ -9346,9 +9357,9 @@ def test_rejection_report_bounds_server_validation_message():
 
     manager._publish_pending_results()
 
-    report = client.publish_parse_result.call_args_list[1].args[0]
-    assert "Unknown role: é" in report.import_errors["a.py"]
-    assert len(report.model_dump_json().encode()) < 32 * 1024
+    upload = client.publish_parse_result.call_args_list[1].args[0]
+    assert "Unknown role: é" in upload.decode().import_errors["a.py"]
+    assert len(upload.get_json()) < 32 * 1024
 
 
 def test_direct_manager_does_not_import_api_client(monkeypatch, mocker):
@@ -9400,6 +9411,7 @@ def test_refused_import_error_report_is_not_replaced_again():
     assert manager._file_stats[file].num_dags == 0
 
 
+@mock.patch("airflow.dag_processing.parse_result_upload.MAX_PUBLICATION_BYTES", 1024 * 1024)
 @mock.patch("airflow.dag_processing.manager.MAX_PUBLICATION_BYTES", 1024 * 1024)
 def test_result_over_the_publication_limit_is_reported_without_sending_it():
     client = mock.create_autospec(DagProcessorAPIClient, instance=True)
@@ -9424,13 +9436,54 @@ def test_result_over_the_publication_limit_is_reported_without_sending_it():
 
     pending = manager._pending_publications[file]
     assert pending.is_rejection_report
-    assert pending.body.serialized_dags == []
-    assert pending.body.import_errors == {
+    report = pending.upload.decode()
+    assert report.serialized_dags == []
+    assert report.import_errors == {
         "a.py": "The parsing result was not published: it exceeds the 1 MiB publication limit."
     }
-    assert pending.body.result_unavailable
+    assert report.result_unavailable
     assert get_api_work_source(manager)._pending_work_acks == [("priority", work)]
     client.publish_parse_result.assert_not_called()
+
+
+@pytest.mark.parametrize("accepts_gzip", [False, True])
+@conf_vars({("workers", "execution_api_retries"): "3"})
+@mock.patch(
+    "airflow.dag_processing.manager.encode_parse_result", autospec=True, side_effect=encode_parse_result
+)
+@mock.patch("airflow.dag_processing.manager.time.monotonic", autospec=True, return_value=100)
+def test_result_is_encoded_once_and_resent_unchanged(clock, encode, accepts_gzip):
+    client = mock.create_autospec(DagProcessorAPIClient, instance=True)
+    client.accepts_gzip_requests = accepts_gzip
+    client.publish_parse_result.side_effect = [make_status_error(503), None]
+    manager = create_manager(max_runs=1, api_client=client)
+    file = _get_file_infos(["a.py"])[0]
+    dag = SdkDAG("large", schedule=None, doc_md="x" * GZIP_THRESHOLD_BYTES)
+    dag.fileloc = "/worker/a.py"
+    dag.relative_fileloc = "a.py"
+    proc = mock.create_autospec(DagFileProcessorProcess, instance=True)
+    proc.id = uuid7()
+    proc.start_time = 99
+    proc.had_callbacks = False
+    proc.api_request_error = None
+    proc.dispatch_sequence = 1
+    proc.parse_source = DagParseSource()
+    proc.parsing_result = DagFileParsingResult(
+        fileloc="a.py", serialized_dags=[LazyDeserializedDAG.from_dag(dag)]
+    )
+
+    manager.handle_parsing_result(file, proc)
+    upload = manager._pending_publications[file].upload
+    manager._publish_pending_results()
+    clock.return_value = 200
+    manager._publish_pending_results()
+
+    encode.assert_called_once_with(mock.ANY, compress=accepts_gzip)
+    assert upload.gzipped is accepts_gzip
+    assert client.publish_parse_result.call_args_list == [mock.call(upload)] * 2
+    assert upload.decode().serialized_dags[0]["dag"]["doc_md"] == "x" * GZIP_THRESHOLD_BYTES
+    assert not manager._pending_publications
+    assert manager._file_stats[file].num_dags == 1
 
 
 def _make_retirement(cause: Exception) -> DagProcessorRegistrationRetired:

@@ -39,6 +39,7 @@ from airflow.dag_processing.manager import (
     DagFileStat,
     PendingDagPublication,
 )
+from airflow.dag_processing.parse_result_upload import ParseResultUpload
 from airflow.dag_processing.processor import DagFileParsingResult, DagFileProcessorProcess, DagParseSource
 from airflow.jobs.job import Job, JobState
 from airflow.models.dag import DagModel
@@ -100,8 +101,8 @@ def test_failed_parse_publishes_an_error_and_ages_out_prior_dags(
     client = mock.create_autospec(DagProcessorAPIClient, instance=True)
     client.get_bundles.return_value = []
 
-    def publish(body):
-        receipt = publish_parse_result(job.id, body, session=session, token=token)
+    def publish(upload):
+        receipt = publish_parse_result(job.id, upload.decode(), session=session, token=token)
         if lose_acknowledgment and client.publish_parse_result.call_count == 1:
             raise httpx2.ReadTimeout("Lost publication acknowledgment")
         return receipt
@@ -133,17 +134,18 @@ def test_failed_parse_publishes_an_error_and_ages_out_prior_dags(
     processor.close.assert_called_once_with()
     assert not manager._processors
     pending = manager._pending_publications[file]
-    assert pending.body.attempt_id == processor.id
-    assert pending.body.dispatch_sequence == processor.dispatch_sequence
+    report = pending.upload.decode()
+    assert pending.upload.attempt_id == processor.id
+    assert report.dispatch_sequence == processor.dispatch_sequence
     assert manager._dispatch_sequence == processor.dispatch_sequence
-    assert pending.body.bundle_name == bundle_name
-    assert pending.body.relative_fileloc == "a.py"
-    assert pending.body.bundle_version == "v1"
-    assert pending.body.bundle_revision == revision
-    assert pending.body.parse_duration == (11 if outcome == "timeout" else 1)
-    assert pending.body.serialized_dags == []
-    assert pending.body.import_errors == {"a.py": mock.ANY}
-    assert 0 < len(pending.body.import_errors["a.py"]) < 2048
+    assert report.bundle_name == bundle_name
+    assert report.relative_fileloc == "a.py"
+    assert report.bundle_version == "v1"
+    assert report.bundle_revision == revision
+    assert report.parse_duration == (11 if outcome == "timeout" else 1)
+    assert report.serialized_dags == []
+    assert report.import_errors == {"a.py": mock.ANY}
+    assert 0 < len(report.import_errors["a.py"]) < 2048
     assert manager._file_stats[file] is previous_stat
 
     manager._publish_pending_results()
@@ -169,10 +171,10 @@ def test_failed_parse_publishes_an_error_and_ages_out_prior_dags(
     error = session.scalar(select(ParseImportError).where(ParseImportError.bundle_name == bundle_name))
     assert error is not None
     assert error.filename == "a.py"
-    assert error.stacktrace == pending.body.import_errors["a.py"]
+    assert error.stacktrace == report.import_errors["a.py"]
     assert receipt.attempt_id == processor.id
     assert receipt.dispatch_sequence == processor.dispatch_sequence
-    assert client.publish_parse_result.call_args_list == [mock.call(pending.body)] * (
+    assert client.publish_parse_result.call_args_list == [mock.call(pending.upload)] * (
         2 if lose_acknowledgment else 1
     )
 
@@ -327,7 +329,7 @@ def test_failed_parse_is_reported_at_once_as_an_unavailable_result(
         manager._collect_results()
 
     processor.close.assert_called_once_with()
-    body = manager._pending_publications[file].body
+    body = manager._pending_publications[file].upload.decode()
     assert body.serialized_dags == []
     assert body.import_errors == {"a.py": f"The parsing result was not published: {reason}."}
     assert body.result_unavailable
@@ -340,7 +342,7 @@ def test_retired_registration_stops_publication():
     for name in ("a.py", "b.py"):
         file = DagFileInfo(bundle_name="testing", rel_path=Path(name))
         manager._pending_publications[file] = PendingDagPublication(
-            body=mock.create_autospec(DagParseResultBody, instance=True),
+            upload=mock.create_autospec(ParseResultUpload, instance=True),
             stat=DagFileStat(),
             refresh_generation=0,
         )

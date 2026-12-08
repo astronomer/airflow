@@ -32,7 +32,7 @@ from airflow.models.errors import IMPORT_ERROR_FILENAME_MAX_LENGTH
 from airflow.utils.helpers import validate_key
 
 MAX_PUBLICATION_BYTES = 16 * 1024 * 1024
-"""Largest request body the Dag parsing endpoints read, measured as the bytes sent."""
+"""Largest request body the Dag parsing endpoints read, measured after any gzip Content-Encoding is decoded."""
 
 
 class ParseWarning(StrictBaseModel):

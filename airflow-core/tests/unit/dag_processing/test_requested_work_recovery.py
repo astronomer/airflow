@@ -33,7 +33,6 @@ from airflow._shared.timezones import timezone
 from airflow.api_fastapi.execution_api.datamodels.dag_parsing import (
     DagBundleInventoryResponse,
     DagBundleStateResponse,
-    DagParseResultBody,
 )
 from airflow.api_fastapi.execution_api.datamodels.taskinstance import TaskInstance
 from airflow.callbacks.callback_requests import DagCallbackRequest, TaskCallbackRequest
@@ -49,6 +48,7 @@ from airflow.dag_processing.manager import (
     DagFileStat,
     PendingDagPublication,
 )
+from airflow.dag_processing.parse_result_upload import ParseResultUpload
 from airflow.dag_processing.processor import DagFileParsingResult, DagFileProcessorProcess, DagParseSource
 
 from tests_common.test_utils.config import conf_vars
@@ -832,7 +832,9 @@ def test_priority_claims_on_an_archive_with_a_dropped_member_are_settled(
     manager._publish_pending_results()
     source.flush()
 
-    assert client.publish_parse_result.call_args.args[0].parsed_definitions == ["archive.zip/good.py"]
+    assert client.publish_parse_result.call_args.args[0].decode().parsed_definitions == [
+        "archive.zip/good.py"
+    ]
     client.acknowledge_work.assert_called_once_with("priority", work)
     assert not source.has_outstanding_work()
     assert manager.max_runs_reached()
@@ -858,8 +860,8 @@ def test_failed_bundle_only_suspends_priority_claims_without_active_attempts(api
         manager._processors[file] = process
     elif stage == "publishing":
         pending = mock.create_autospec(PendingDagPublication, instance=True)
-        pending.body = mock.create_autospec(DagParseResultBody, instance=True)
-        pending.body.attempt_id = attempt_id
+        pending.upload = mock.create_autospec(ParseResultUpload, instance=True)
+        pending.upload.attempt_id = attempt_id
         manager._pending_publications[file] = pending
 
     assert manager.claim_priority_files() == []

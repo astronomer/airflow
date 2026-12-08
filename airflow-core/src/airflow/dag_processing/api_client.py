@@ -25,7 +25,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 from uuid import UUID
 
@@ -40,7 +40,6 @@ from airflow.api_fastapi.execution_api.datamodels.dag_parsing import (
     DagBundleInventoryBody,
     DagBundleInventoryResponse,
     DagBundleStateResponse,
-    DagParseResultBody,
     DagParseResultResponse,
     ProcessorWorkAckBody,
     ProcessorWorkClaimBody,
@@ -62,6 +61,9 @@ from airflow.dag_processing.timeouts import get_job_heartbeat_timeout
 from airflow.sdk.api.client import BearerAuth, Client
 from airflow.sdk.execution_time.comms import GetConnection, GetVariable, MaskSecret
 from airflow.sdk.execution_time.request_handlers import handle_get_connection, handle_get_variable
+
+if TYPE_CHECKING:
+    from airflow.dag_processing.parse_result_upload import ParseResultUpload
 
 log = structlog.get_logger(__name__)
 
@@ -121,6 +123,25 @@ def get_error_reason(error: httpx2.HTTPStatusError) -> str | None:
         return None
     detail = payload.get("detail") if isinstance(payload, dict) else None
     return detail.get("reason") if isinstance(detail, dict) else None
+
+
+def is_gzip_accepted(accept_encoding: str) -> bool:
+    """Whether an ``Accept-Encoding`` response header (RFC 7694) lists gzip for request bodies."""
+    for item in accept_encoding.split(","):
+        coding, *params = (part.strip().lower() for part in item.split(";"))
+        if coding == "gzip":
+            return "q=0" not in params and "q=0.0" not in params
+    return False
+
+
+def _is_unsupported_encoding(error: httpx2.HTTPStatusError) -> bool:
+    """
+    Whether a server may have refused a compressed body because it cannot decode it.
+
+    A server without gzip support reads the body as JSON and answers 400, as gzip bytes are not UTF-8.
+    A server with it answers 400 only for a body it could not read, which a plain resend can repair.
+    """
+    return error.response.status_code in (400, 415)
 
 
 def get_status_code(error: httpx2.HTTPError) -> int | None:
@@ -198,7 +219,12 @@ class DagProcessorAPIClient(Client):
         self._pending_claims: dict[str, _PendingWorkClaim] = {}
         self._claim_sequences: dict[str, int] = {}
         self._claim_group_starts: dict[str, int] = {}
+        self._accepts_gzip_requests = False
         super().__init__(base_url=base_url, token="", **kwargs)
+        self.event_hooks = {
+            **self.event_hooks,
+            "response": [self._record_accepted_encodings, *self.event_hooks["response"]],
+        }
 
     @property
     def registration_id(self) -> UUID:
@@ -211,6 +237,21 @@ class DagProcessorAPIClient(Client):
     @property
     def restart_required(self) -> bool:
         return self._restart_required
+
+    @property
+    def accepts_gzip_requests(self) -> bool:
+        """
+        Whether the API server last said it decodes gzip request bodies.
+
+        Servers that decode them list gzip in an ``Accept-Encoding`` response header on the Dag parsing
+        endpoints, which the processor calls before it publishes any result. A server without support
+        never sends it, so results stay plain JSON.
+        """
+        return self._accepts_gzip_requests
+
+    def _record_accepted_encodings(self, response: httpx2.Response) -> None:
+        if (accept_encoding := response.headers.get("Accept-Encoding")) is not None:
+            self._accepts_gzip_requests = is_gzip_accepted(accept_encoding)
 
     @contextmanager
     def use_bundle(self, bundle_name: str) -> Iterator[DagProcessorAPIClient]:
@@ -471,13 +512,35 @@ class DagProcessorAPIClient(Client):
         response = self.request("POST", f"jobs/{job_id}/heartbeat", retry=False, headers=_JOB_API_HEADERS)
         return JobHeartbeatResponse.model_validate_json(response.content).state
 
-    def publish_parse_result(self, body: DagParseResultBody) -> DagParseResultResponse:
-        """Publish once; the manager retains the request and schedules acknowledgment recovery."""
+    def publish_parse_result(self, upload: ParseResultUpload) -> DagParseResultResponse:
+        """
+        Publish once; the manager retains the upload and schedules acknowledgment recovery.
+
+        A compressed upload is sent as plain JSON to a server that does not accept gzip. If a server
+        refuses the compressed body as undecodable, for example an older server behind the same load
+        balancer, it is resent as plain JSON at once and later results are not compressed.
+        """
+        if upload.gzipped and self._accepts_gzip_requests:
+            try:
+                return self._send_parse_result(upload.content, gzipped=True)
+            except httpx2.HTTPStatusError as error:
+                if not _is_unsupported_encoding(error):
+                    raise
+                self._accepts_gzip_requests = False
+                log.warning(
+                    "The API server refused a compressed parse result; sending plain JSON",
+                    job_id=self._job_id,
+                    status_code=error.response.status_code,
+                )
+        return self._send_parse_result(upload.get_json(), gzipped=False)
+
+    def _send_parse_result(self, content: bytes, *, gzipped: bool) -> DagParseResultResponse:
+        headers = {**_JOB_API_HEADERS, "Content-Encoding": "gzip"} if gzipped else _JOB_API_HEADERS
         response = self.request(
             "POST",
             f"jobs/{self._require_job_id()}/parse-results",
-            content=body.model_dump_json(),
-            headers=_JOB_API_HEADERS,
+            content=content,
+            headers=headers,
             retry=False,
             timeout=self._get_response_timeout(),
         )

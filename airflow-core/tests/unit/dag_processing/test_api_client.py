@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import math
 import runpy
@@ -44,6 +45,7 @@ from airflow.dag_processing.api_client import (
 )
 from airflow.dag_processing.api_requested_work import ExecutionAPIWorkSource
 from airflow.dag_processing.bundles.local import LocalDagBundle
+from airflow.dag_processing.parse_result_upload import GZIP_THRESHOLD_BYTES, encode_parse_result
 from airflow.sdk.api.client import API_RETRIES, Client
 from airflow.sdk.api.datamodels import _generated
 from airflow.sdk.execution_time import task_runner
@@ -1194,15 +1196,18 @@ def test_exchange_failure_restores_context_and_signals_a_closed_job(
 def test_publication_attempt_does_not_sleep_through_heartbeats(
     make_client, clock, expired, failure, make_registration_response
 ):
-    body = DagParseResultBody(
-        attempt_id=uuid7(),
-        dispatch_sequence=1,
-        bundle_name="bundle-a",
-        relative_fileloc="dag.py",
-        parse_duration=0.1,
-        serialized_dags=[],
-        source_codes=[],
-        dag_source_indexes={},
+    body = encode_parse_result(
+        DagParseResultBody(
+            attempt_id=uuid7(),
+            dispatch_sequence=1,
+            bundle_name="bundle-a",
+            relative_fileloc="dag.py",
+            parse_duration=0.1,
+            serialized_dags=[],
+            source_codes=[],
+            dag_source_indexes={},
+        ),
+        compress=False,
     )
     responses = [make_registration_response()]
     if expired:
@@ -1232,6 +1237,147 @@ def test_publication_attempt_does_not_sleep_through_heartbeats(
     assert client.heartbeat() == JobState.RUNNING
     assert client.publish_parse_result(body).attempt_id == body.attempt_id
     assert requests[-1].content == requests[-3].content
+
+
+def make_upload(*, compress: bool, size: int = GZIP_THRESHOLD_BYTES):
+    return encode_parse_result(
+        DagParseResultBody(
+            attempt_id=uuid7(),
+            dispatch_sequence=1,
+            bundle_name="bundle-a",
+            relative_fileloc="dag.py",
+            parse_duration=0.1,
+            serialized_dags=[],
+            source_codes=[],
+            dag_source_indexes={},
+            import_errors={"dag.py": "x" * size},
+        ),
+        compress=compress,
+    )
+
+
+def make_receipt(upload):
+    return httpx2.Response(
+        200, json={"attempt_id": str(upload.attempt_id), "accepted_at": "2026-10-05T12:00:00Z"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("header", "accepted"),
+    [
+        ("gzip", True),
+        ("identity, GZIP", True),
+        ("br;q=1, gzip;q=0.5", True),
+        ("gzip;q=0", False),
+        ("identity", False),
+        ("", False),
+    ],
+)
+def test_reads_whether_the_server_accepts_gzip_requests(header, accepted):
+    assert api_client.is_gzip_accepted(header) is accepted
+
+
+def test_learns_gzip_support_from_responses_that_state_it(make_client, make_registration_response):
+    client, _ = make_client(
+        make_registration_response(),
+        httpx2.Response(200, json=[], headers={"Accept-Encoding": "gzip"}),
+        httpx2.Response(200, json={"state": "running"}),
+        httpx2.Response(200, json=[], headers={"Accept-Encoding": "identity"}),
+    )
+    client.register_job()
+    assert not client.accepts_gzip_requests
+
+    client.get_bundles()
+    assert client.accepts_gzip_requests
+    # Routes that do not decode request bodies say nothing, which leaves what was learned.
+    client.heartbeat()
+    assert client.accepts_gzip_requests
+    client.get_bundles()
+    assert not client.accepts_gzip_requests
+
+
+@pytest.mark.parametrize(("compressed", "server_accepts"), [(True, True), (True, False), (False, True)])
+def test_publishes_compressed_uploads_only_to_servers_that_accept_them(
+    make_client, make_registration_response, compressed, server_accepts
+):
+    upload = make_upload(compress=compressed)
+    client, requests = make_client(
+        make_registration_response(),
+        httpx2.Response(200, json=[], headers={"Accept-Encoding": "gzip" if server_accepts else "identity"}),
+        make_receipt(upload),
+    )
+    client.register_job()
+    client.get_bundles()
+
+    assert client.publish_parse_result(upload).attempt_id == upload.attempt_id
+
+    sent = requests[-1]
+    if compressed and server_accepts:
+        assert sent.headers["Content-Encoding"] == "gzip"
+        assert sent.content == upload.content
+        assert gzip.decompress(sent.content) == upload.get_json()
+    else:
+        assert "Content-Encoding" not in sent.headers
+        assert sent.content == upload.get_json()
+    assert sent.headers["Content-Type"] == "application/json"
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param(httpx2.Response(415, json={"detail": "Unsupported"}), id="unsupported-media-type"),
+        pytest.param(
+            httpx2.Response(400, json={"detail": "There was an error parsing the body"}),
+            id="server-reading-gzip-as-json",
+        ),
+    ],
+)
+def test_resends_plain_json_when_a_server_cannot_decode_gzip(
+    make_client, make_registration_response, refusal
+):
+    upload = make_upload(compress=True)
+    client, requests = make_client(
+        make_registration_response(),
+        httpx2.Response(200, json=[], headers={"Accept-Encoding": "gzip"}),
+        refusal,
+        make_receipt(upload),
+    )
+    client.register_job()
+    client.get_bundles()
+
+    assert client.publish_parse_result(upload).attempt_id == upload.attempt_id
+
+    assert requests[-2].headers["Content-Encoding"] == "gzip"
+    assert "Content-Encoding" not in requests[-1].headers
+    assert requests[-1].content == upload.get_json()
+    assert not client.accepts_gzip_requests
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        httpx2.Response(422, json={"detail": {"reason": "invalid_dag", "message": "bad"}}),
+        httpx2.Response(422, json={"detail": [{"type": "json_invalid", "loc": ["body", 0], "msg": "x"}]}),
+        httpx2.Response(413, json={"detail": "Request body exceeds 16 MiB"}),
+    ],
+)
+def test_does_not_resend_a_compressed_upload_refused_for_its_content(
+    make_client, make_registration_response, refusal
+):
+    upload = make_upload(compress=True)
+    client, requests = make_client(
+        make_registration_response(),
+        httpx2.Response(200, json=[], headers={"Accept-Encoding": "gzip"}),
+        refusal,
+    )
+    client.register_job()
+    client.get_bundles()
+
+    with pytest.raises(httpx2.HTTPStatusError):
+        client.publish_parse_result(upload)
+
+    assert len(requests) == 3
+    assert client.accepts_gzip_requests
 
 
 def test_inventory_waits_for_a_slow_write_but_connects_quickly(make_client, make_registration_response):
