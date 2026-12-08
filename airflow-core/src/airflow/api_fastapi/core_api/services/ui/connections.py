@@ -22,6 +22,7 @@ from collections.abc import MutableMapping
 from functools import cache
 from typing import TYPE_CHECKING, Literal
 
+from airflow._shared.secrets_masker import should_hide_value_for_key
 from airflow.api_fastapi.core_api.datamodels.connections import (
     ConnectionHookFieldBehavior,
     ConnectionHookMetaData,
@@ -220,6 +221,18 @@ class HookMetaService:
         )
 
     @staticmethod
+    def _add_password_format_if_sensitive(field_name: str, param: MutableMapping) -> MutableMapping:
+        """Render a string field whose value the secrets masker redacts by name as a password input."""
+        schema = param.get("schema") or {}
+        field_type = schema.get("type")
+        field_types = [field_type] if isinstance(field_type, str) else field_type or []
+        if "string" not in field_types or "format" in schema or "enum" in schema:
+            return param
+        if not should_hide_value_for_key(field_name):
+            return param
+        return {**param, "schema": {**schema, "format": "password"}}
+
+    @staticmethod
     def _convert_extra_fields(form_widgets: dict[str, ConnectionFormWidgetInfo]) -> dict[str, MutableMapping]:
         result: dict[str, MutableMapping] = {}
         for key, form_widget in form_widgets.items():
@@ -228,10 +241,10 @@ class HookMetaService:
 
             if isinstance(form_widget.field, dict):
                 # yaml path, form widgets read from yaml and already present in SerializedParam.dump() format
-                hook_widgets[form_widget.field_name] = form_widget.field
+                param = form_widget.field
             elif isinstance(form_widget.field, HookMetaService.MockBaseField):
                 # legacy path, form widgets created using mocked WTForms fields, need to convert to SerializedParam.dump()
-                hook_widgets[form_widget.field_name] = form_widget.field.param.dump()
+                param = form_widget.field.param.dump()
             elif type(form_widget.field).__name__ == "UnboundField":
                 # handle real WTForms fields gracefully without needing mock patches
                 field_class_name = getattr(form_widget.field.field_class, "__name__", "")
@@ -270,11 +283,13 @@ class HookMetaService:
                     **format_dict,
                     **enum,
                 ).dump()
-                hook_widgets[form_widget.field_name] = param
             else:
                 log.error("Unknown form widget in %s: %s", hook_key, form_widget)
                 continue
 
+            hook_widgets[form_widget.field_name] = HookMetaService._add_password_format_if_sensitive(
+                form_widget.field_name, param
+            )
             result[hook_key] = hook_widgets
         return result
 

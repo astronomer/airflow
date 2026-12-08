@@ -17,11 +17,13 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 from unittest import mock
 
 import pytest
 
+from airflow._shared.secrets_masker import _secrets_masker
 from airflow.api_fastapi.core_api.datamodels.connections import (
     ConnectionHookFieldBehavior,
     ConnectionHookMetaData,
@@ -286,6 +288,76 @@ class TestConvertExtraFields:
         )
 
         assert result == {"mysql": {"foo": {"schema": {}}}}
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            pytest.param({"value": None, "schema": {"type": ["string", "null"]}}, id="dict"),
+            pytest.param(HookMetaService.MockStringField(label="Some label"), id="mocked-wtforms"),
+            pytest.param(UnboundField(StringField, "Some label"), id="unbound-wtforms"),
+        ],
+    )
+    def test_string_field_with_sensitive_name_renders_as_password(self, field):
+        result = HookMetaService._convert_extra_fields(
+            {"extra__some__api_key": make_widget(field, "api_key")}
+        )
+
+        assert result["some"]["api_key"]["schema"]["format"] == "password"
+
+    @pytest.mark.parametrize(
+        ("field_name", "schema", "expected_schema"),
+        [
+            pytest.param(
+                "api_key",
+                {"type": "string"},
+                {"type": "string", "format": "password"},
+                id="sensitive-bare-string-type",
+            ),
+            pytest.param(
+                "endpoint",
+                {"type": ["string", "null"]},
+                {"type": ["string", "null"]},
+                id="name-not-sensitive",
+            ),
+            pytest.param(
+                "use_token", {"type": ["boolean", "null"]}, {"type": ["boolean", "null"]}, id="not-a-string"
+            ),
+            pytest.param(
+                "private_key",
+                {"type": ["string", "null"], "format": "multiline"},
+                {"type": ["string", "null"], "format": "multiline"},
+                id="has-format",
+            ),
+            pytest.param(
+                "token_type",
+                {"type": ["string", "null"], "enum": ["a", "b"]},
+                {"type": ["string", "null"], "enum": ["a", "b"]},
+                id="enum",
+            ),
+        ],
+    )
+    def test_password_format_is_added_only_to_free_text_sensitive_fields(
+        self, field_name, schema, expected_schema
+    ):
+        field = {"value": None, "schema": schema}
+        original = copy.deepcopy(field)
+
+        result = HookMetaService._convert_extra_fields(
+            {f"extra__some__{field_name}": make_widget(field, field_name)}
+        )
+
+        assert result["some"][field_name]["schema"] == expected_schema
+        assert field == original
+
+    @mock.patch.object(_secrets_masker(), "sensitive_variables_fields", ["tenant_ref"])
+    def test_configured_sensitive_name_renders_as_password(self):
+        field = {"value": None, "schema": {"type": ["string", "null"]}}
+
+        result = HookMetaService._convert_extra_fields(
+            {"extra__some__tenant_ref": make_widget(field, "tenant_ref")}
+        )
+
+        assert result["some"]["tenant_ref"]["schema"]["format"] == "password"
 
 
 class TestGetHooksWithMockedFab:
