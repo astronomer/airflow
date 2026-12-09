@@ -37,6 +37,7 @@ from uuid6 import uuid7
 from airflow import settings
 from airflow._shared.timezones import timezone
 from airflow.api_fastapi.execution_api.datamodels.dag_parsing import (
+    MAX_PARSE_RESULT_BYTES_HEADER,
     MAX_PUBLICATION_BYTES,
     DagParseResultBody,
     ProcessorWorkItem,
@@ -48,6 +49,7 @@ from airflow.api_fastapi.execution_api.routes.dag_parsing import (
     _compute_payload_hash,
     _validate_job,
     get_bundles,
+    get_max_parse_result_bytes,
 )
 from airflow.api_fastapi.execution_api.security import require_auth
 from airflow.api_fastapi.execution_api.versions import bundle
@@ -571,18 +573,110 @@ def test_dags_are_checked_before_the_job_is_locked(reject, validate_job, client,
     ]
 
 
-@mock.patch("airflow.api_fastapi.execution_api.routes.dag_parsing.MAX_PUBLICATION_BYTES", 10)
+MIB = 1024 * 1024
+
+
+def pad_to(body, size):
+    """Pad the captured source so the body's JSON is exactly ``size`` bytes."""
+    source = body["source_codes"][0]
+    source["source_code"] = ""
+    source["source_code"] = "x" * (size - len(json.dumps(body).encode()))
+    content = json.dumps(body).encode()
+    assert len(content) == size
+    return content
+
+
+@mock.patch(
+    "airflow.api_fastapi.execution_api.routes.dag_parsing.get_max_parse_result_bytes",
+    autospec=True,
+    return_value=10,
+)
 @pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
-@pytest.mark.parametrize("path", ["parse-results", "bundles/bundle/inventory"])
-def test_rejects_a_body_over_the_limit_before_reading_it(client, session, job, body, path, chunked):
+def test_rejects_a_parse_result_over_the_limit_before_reading_it(limit, client, session, job, body, chunked):
     content = json.dumps(body).encode()
     response = client.post(
-        f"/execution/jobs/{job.id}/{path}",
+        f"/execution/jobs/{job.id}/parse-results",
         content=iter([content]) if chunked else content,
         headers={"Content-Type": "application/json"},
     )
     assert response.status_code == 413, response.json()
     assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+
+
+@conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "32"})
+@mock.patch("airflow.api_fastapi.execution_api.routes.dag_parsing.MAX_PUBLICATION_BYTES", 10)
+@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
+def test_inventory_keeps_its_limit_when_parse_results_are_raised(client, session, job, chunked):
+    content = json.dumps({"files": ["a.py"]}).encode()
+    response = client.post(
+        f"/execution/jobs/{job.id}/bundles/bundle/inventory",
+        content=iter([content]) if chunked else content,
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 413, response.json()
+    assert response.json()["detail"].endswith("exceeds the 10-byte limit")
+    assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+
+
+@conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "1"})
+@pytest.mark.parametrize(
+    ("offset", "accepted"), [(-1, True), (0, True), (1, False)], ids=["below", "at", "above"]
+)
+@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
+@pytest.mark.parametrize("gzipped", [False, True], ids=["plain", "gzip"])
+def test_configured_limit_applies_to_the_decoded_parse_result(
+    client, session, job, body, gzipped, chunked, offset, accepted
+):
+    content = pad_to(body, MIB + offset)
+    if gzipped:
+        response = post_gzip(client, job, body, chunked=chunked)
+    else:
+        response = client.post(
+            f"/execution/jobs/{job.id}/parse-results",
+            content=iter([content]) if chunked else content,
+            headers={"Content-Type": "application/json"},
+        )
+
+    if accepted:
+        assert response.status_code == 200, response.json()
+        assert session.scalar(select(SerializedDagModel)).dag_id == "published"
+        return
+    assert response.status_code == 413, response.json()
+    expected = {
+        (False, False): f"Request body of {MIB + 1} bytes exceeds the {MIB}-byte limit",
+        (False, True): f"Request body exceeds the {MIB}-byte limit",
+        (True, False): f"Decoded request body exceeds the {MIB}-byte limit",
+        (True, True): f"Decoded request body exceeds the {MIB}-byte limit",
+    }
+    assert response.json()["detail"] == expected[gzipped, chunked]
+    assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+
+
+@pytest.mark.parametrize(("offset", "status_code"), [(0, 422), (1, 413)], ids=["at", "above"])
+def test_parse_result_limit_defaults_to_16_mib(client, job, offset, status_code):
+    assert client.get(f"/execution/jobs/{job.id}/bundles").headers[MAX_PARSE_RESULT_BYTES_HEADER] == str(
+        16 * MIB
+    )
+    # A body within the limit is read and refused as invalid JSON; one over it is never read.
+    response = client.post(
+        f"/execution/jobs/{job.id}/parse-results",
+        content=b"x" * (16 * MIB + offset),
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == status_code
+
+
+@conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "32"})
+def test_bundle_catalog_advertises_the_configured_parse_result_limit(client, job):
+    response = client.get(f"/execution/jobs/{job.id}/bundles")
+    assert response.status_code == 200, response.json()
+    assert response.headers[MAX_PARSE_RESULT_BYTES_HEADER] == str(32 * MIB)
+
+
+@conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "0"})
+def test_parse_result_limit_must_be_positive():
+    with pytest.raises(ValueError, match="must be at least 1"):
+        get_max_parse_result_bytes()
 
 
 def post_gzip(client, job, body, *, content=None, chunked=False, level=1):
@@ -611,23 +705,16 @@ def test_gzip_publication_has_the_receipt_of_its_plain_json(client, session, job
     assert changed.json()["detail"] == {"reason": "publication_conflict"}
 
 
-@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
-def test_gzip_limit_applies_to_the_decoded_body(client, session, job, body, chunked):
-    decoded_size = len(json.dumps(body).encode())
-    with mock.patch(
-        "airflow.api_fastapi.execution_api.routes.dag_parsing.MAX_PUBLICATION_BYTES", decoded_size - 1
-    ):
-        response = post_gzip(client, job, body, chunked=chunked)
-    assert response.status_code == 413, response.json()
-    assert session.scalar(select(DagProcessorPublicationReceipt)) is None
-
-
 def test_gzip_may_exceed_the_limit_on_the_wire_for_a_body_within_it(client, job, body):
     # Stored deflate blocks model input gzip cannot shrink: the body sent is larger than the body decoded.
     plain = json.dumps(body).encode()
     stored = gzip.compress(plain, 0, mtime=0)
     assert len(stored) > len(plain)
-    with mock.patch("airflow.api_fastapi.execution_api.routes.dag_parsing.MAX_PUBLICATION_BYTES", len(plain)):
+    with mock.patch(
+        "airflow.api_fastapi.execution_api.routes.dag_parsing.get_max_parse_result_bytes",
+        autospec=True,
+        return_value=len(plain),
+    ):
         response = post_gzip(client, job, body, content=stored)
     assert response.status_code == 200, response.json()
 

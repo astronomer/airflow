@@ -2483,6 +2483,21 @@ execution_api:
       default: "urn:airflow.apache.org:task"
       example: ~
       type: string
+    max_dag_parse_result_size_mib:
+      version_added: 3.5.0
+      description: |
+        Largest parse result, in MiB (1 MiB is 1,048,576 bytes), that the API server accepts from a Dag
+        processor running with ``[dag_processor] use_execution_api``. The limit applies to the JSON after
+        any gzip encoding is decoded. Processors read it from the API server and report a larger result
+        as an import error instead of sending it. Bundle inventories and other requests keep their 16 MiB
+        limit.
+
+        Each API server worker can hold a parse result of this size in memory several times over while
+        it validates and stores it, so raise it only as far as your largest Dag files need and size
+        worker memory accordingly. Set the same value on every API server replica.
+      type: integer
+      example: "32"
+      default: "16"
 lineage:
   description: ~
   options:

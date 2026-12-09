@@ -613,9 +613,32 @@ execution of user code, so a crash after a callback's side effect can repeat it.
 remaining acknowledgments for ``job_heartbeat_timeout``.
 
 The API checks bundle access and Dag ownership before accepting a result and never reads the
-processor's source paths. Publication and inventory bodies are limited to 16 MiB. When the API
-refuses a result for its content or size, the processor publishes an import error for the file
-instead.
+processor's source paths. When the API refuses a result for its content or size, the processor
+publishes an import error for the file instead.
+
+Parse result size limit
+^^^^^^^^^^^^^^^^^^^^^^^
+
+A parse result is the JSON for one file's Dags, measured after any gzip encoding is decoded. The API
+server accepts results up to ``[execution_api] max_dag_parse_result_size_mib``, 16 MiB by default.
+Bundle inventories and other processor requests stay limited to 16 MiB. The processor reads the
+limit from the API server when it starts and on each bundle refresh check
+(``[dag_processor] bundle_refresh_check_interval``). It reports a larger result as an import error
+that gives the result's size and the limit, without sending it.
+
+Set the limit on the API servers, not on the processors. Each API server worker can hold a result of
+this size in memory several times over while it validates and stores it, so raise the limit only as
+far as your largest Dag files need, and size API server memory for the number of large results that
+can arrive at once.
+
+To raise the limit across several API server replicas, set the new value on every replica and
+restart them. Processors use the new limit from their next catalog read. Until then they keep
+checking results against the old limit.
+
+If a processor sends a result to a replica with a lower limit, that replica refuses it. The file
+then shows an import error until it is parsed again on a replica with the higher limit. To lower the
+limit, change it on every replica the same way. Results between the two limits fail as import
+errors from then on.
 
 Isolated deployment example
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^

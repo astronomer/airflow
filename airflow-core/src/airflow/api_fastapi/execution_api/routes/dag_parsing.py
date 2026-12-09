@@ -36,6 +36,7 @@ from airflow._shared.timezones import timezone
 from airflow.api_fastapi.common.db.common import SessionDep
 from airflow.api_fastapi.core_api.openapi.exceptions import create_openapi_http_exception_doc
 from airflow.api_fastapi.execution_api.datamodels.dag_parsing import (
+    MAX_PARSE_RESULT_BYTES_HEADER,
     MAX_PUBLICATION_BYTES,
     DagBundleInventoryBody,
     DagBundleInventoryResponse,
@@ -93,22 +94,38 @@ ACCEPTED_REQUEST_ENCODINGS = "gzip"
 """Advertised in ``Accept-Encoding`` response headers (RFC 7694) so processors know to compress."""
 
 
-def _get_max_gzip_bytes() -> int:
+def get_max_parse_result_bytes() -> int:
+    """Read the decoded size limit for parse results from ``[execution_api] max_dag_parse_result_size_mib``."""
+    mib = conf.getint("execution_api", "max_dag_parse_result_size_mib")
+    if mib < 1:
+        raise ValueError(f"[execution_api] max_dag_parse_result_size_mib must be at least 1, not {mib}")
+    return mib * 1024 * 1024
+
+
+def _get_max_gzip_bytes(limit: int) -> int:
     """
-    Bound the bytes sent for a gzip body whose decoded size is within the publication limit.
+    Bound the bytes sent for a gzip body whose decoded size is within ``limit``.
 
     Incompressible input grows under deflate by under 0.1% plus a fixed header, so this admits a valid
     near-limit result while the decoded size remains the real limit.
     """
-    return MAX_PUBLICATION_BYTES + MAX_PUBLICATION_BYTES // 1024 + 1024
+    return limit + limit // 1024 + 1024
+
+
+def _build_too_large_error(limit: int, *, size: int | None = None, decoded: bool = False) -> HTTPException:
+    body = "Decoded request body" if decoded else "Request body"
+    of_size = f" of {size} bytes" if size is not None else ""
+    return HTTPException(
+        status.HTTP_413_CONTENT_TOO_LARGE, detail=f"{body}{of_size} exceeds the {limit}-byte limit"
+    )
 
 
 class _GzipBodyDecoder:
-    """Decode a gzip body chunk by chunk, keeping only decoded bytes, up to the publication limit."""
+    """Decode a gzip body chunk by chunk, keeping only decoded bytes, up to ``limit``."""
 
-    def __init__(self, too_large: HTTPException) -> None:
+    def __init__(self, limit: int) -> None:
         self._decompressor = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
-        self._too_large = too_large
+        self._limit = limit
         self.body = bytearray()
 
     def feed(self, chunk: bytes) -> None:
@@ -117,11 +134,11 @@ class _GzipBodyDecoder:
                 raise _invalid_gzip()
             try:
                 # One byte past the limit is enough to know the body is too large.
-                self.body += self._decompressor.decompress(chunk, MAX_PUBLICATION_BYTES - len(self.body) + 1)
+                self.body += self._decompressor.decompress(chunk, self._limit - len(self.body) + 1)
             except zlib.error as error:
                 raise _invalid_gzip() from error
-            if len(self.body) > MAX_PUBLICATION_BYTES:
-                raise self._too_large
+            if len(self.body) > self._limit:
+                raise _build_too_large_error(self._limit, decoded=True)
             chunk = self._decompressor.unconsumed_tail or self._decompressor.unused_data
 
     def finish(self) -> bytes:
@@ -138,18 +155,19 @@ class DagParsingRoute(ExecutionAPIRoute):
     """
     Refuse request bodies over the publication limit before they are read into memory.
 
+    Parse results are limited by ``[execution_api] max_dag_parse_result_size_mib``, which every response
+    advertises in ``MAX_PARSE_RESULT_BYTES_HEADER``; the other endpoints by ``MAX_PUBLICATION_BYTES``.
     A gzip-encoded body is decoded while it is read. The limit applies to its decoded size, and the bytes
     sent may exceed it only by deflate's overhead on incompressible input.
     """
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
+        is_parse_result = self.path_format.endswith("/parse-results")
 
         async def handle_bounded_request(request: Request) -> Response:
-            too_large = HTTPException(
-                status.HTTP_413_CONTENT_TOO_LARGE,
-                detail=f"Request body exceeds {MAX_PUBLICATION_BYTES // (1024 * 1024)} MiB",
-            )
+            parse_result_limit = get_max_parse_result_bytes()
+            limit = parse_result_limit if is_parse_result else MAX_PUBLICATION_BYTES
             encoding = request.headers.get("content-encoding", "identity").strip().lower()
             if encoding not in ("identity", "gzip"):
                 raise HTTPException(
@@ -157,18 +175,18 @@ class DagParsingRoute(ExecutionAPIRoute):
                     detail=f"Unsupported Content-Encoding {encoding!r}",
                     headers={"Accept-Encoding": ACCEPTED_REQUEST_ENCODINGS},
                 )
-            max_sent = _get_max_gzip_bytes() if encoding == "gzip" else MAX_PUBLICATION_BYTES
+            max_sent = _get_max_gzip_bytes(limit) if encoding == "gzip" else limit
             declared = request.headers.get("content-length", "")
             if declared.isdigit() and int(declared) > max_sent:
-                raise too_large
-            decoder = _GzipBodyDecoder(too_large) if encoding == "gzip" else None
+                raise _build_too_large_error(limit, size=int(declared) if encoding == "identity" else None)
+            decoder = _GzipBodyDecoder(limit) if encoding == "gzip" else None
             body = bytearray()
             sent = 0
             try:
                 async for chunk in request.stream():
                     sent += len(chunk)
                     if sent > max_sent:
-                        raise too_large
+                        raise _build_too_large_error(limit)
                     if decoder is not None:
                         decoder.feed(chunk)
                     else:
@@ -202,6 +220,7 @@ class DagParsingRoute(ExecutionAPIRoute):
 
             response = await handler(Request(scope, receive))
             response.headers["Accept-Encoding"] = ACCEPTED_REQUEST_ENCODINGS
+            response.headers[MAX_PARSE_RESULT_BYTES_HEADER] = str(parse_result_limit)
             return response
 
         return handle_bounded_request
