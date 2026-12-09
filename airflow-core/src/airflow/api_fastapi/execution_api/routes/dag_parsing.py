@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import zlib
+from contextlib import AsyncExitStack
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 from uuid import UUID
@@ -27,6 +28,8 @@ from uuid import UUID
 import structlog
 from cadwyn import VersionedAPIRouter
 from fastapi import HTTPException, Request, Security, status
+from fastapi.dependencies.utils import get_dependant, get_parameterless_sub_dependant, solve_dependencies
+from fastapi.exceptions import RequestValidationError
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import selectinload
 from starlette.requests import ClientDisconnect
@@ -113,11 +116,22 @@ def _get_max_gzip_bytes(limit: int) -> int:
 
 
 def _build_too_large_error(limit: int, *, size: int | None = None, decoded: bool = False) -> HTTPException:
+    """
+    Refuse a body over ``limit``; ``size`` is its decoded size when the request declares it.
+
+    The processor reads ``limit`` from the detail, as the replica refusing a result may enforce a lower
+    limit than the one the processor read from another replica's catalog.
+    """
     body = "Decoded request body" if decoded else "Request body"
     of_size = f" of {size} bytes" if size is not None else ""
-    return HTTPException(
-        status.HTTP_413_CONTENT_TOO_LARGE, detail=f"{body}{of_size} exceeds the {limit}-byte limit"
-    )
+    detail: dict[str, Any] = {
+        "reason": "too_large",
+        "message": f"{body}{of_size} exceeds the {limit}-byte limit",
+        "limit": limit,
+    }
+    if size is not None:
+        detail["size"] = size
+    return HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, detail=detail)
 
 
 class _GzipBodyDecoder:
@@ -126,7 +140,7 @@ class _GzipBodyDecoder:
     def __init__(self, limit: int) -> None:
         self._decompressor = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
         self._limit = limit
-        self.body = bytearray()
+        self._body = bytearray()
 
     def feed(self, chunk: bytes) -> None:
         while chunk:
@@ -134,21 +148,52 @@ class _GzipBodyDecoder:
                 raise _invalid_gzip()
             try:
                 # One byte past the limit is enough to know the body is too large.
-                self.body += self._decompressor.decompress(chunk, self._limit - len(self.body) + 1)
+                self._body += self._decompressor.decompress(chunk, self._limit - len(self._body) + 1)
             except zlib.error as error:
                 raise _invalid_gzip() from error
-            if len(self.body) > self._limit:
+            if len(self._body) > self._limit:
                 raise _build_too_large_error(self._limit, decoded=True)
             chunk = self._decompressor.unconsumed_tail or self._decompressor.unused_data
 
     def finish(self) -> bytes:
         if not self._decompressor.eof:
             raise _invalid_gzip()
-        return bytes(self.body)
+        return bytes(self._body)
 
 
 def _invalid_gzip() -> HTTPException:
     return HTTPException(status.HTTP_400_BAD_REQUEST, detail="The request body is not a single gzip member")
+
+
+async def _read_bounded_body(request: Request, *, limit: int, gzipped: bool) -> bytes:
+    """
+    Read the body, decoding gzip as it arrives, and refuse it once it is over ``limit``.
+
+    Only the returned bytes outlive the call, so the handler validates the body without a second copy.
+    """
+    max_sent = _get_max_gzip_bytes(limit) if gzipped else limit
+    decoder = _GzipBodyDecoder(limit) if gzipped else None
+    body = bytearray()
+    sent = 0
+    try:
+        async for chunk in request.stream():
+            sent += len(chunk)
+            if sent > max_sent:
+                raise _build_too_large_error(limit)
+            if decoder is not None:
+                decoder.feed(chunk)
+            else:
+                body += chunk
+    except ClientDisconnect as error:
+        # FastAPI reports a body it could not read as a bad request rather than a server error.
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, detail="The client disconnected while sending the body"
+        ) from error
+    return decoder.finish() if decoder is not None else bytes(body)
+
+
+def _accept_authorized_request() -> None:
+    """Stand in for the endpoint while only the route's security dependencies are solved."""
 
 
 class DagParsingRoute(ExecutionAPIRoute):
@@ -159,11 +204,33 @@ class DagParsingRoute(ExecutionAPIRoute):
     advertises in ``MAX_PARSE_RESULT_BYTES_HEADER``; the other endpoints by ``MAX_PUBLICATION_BYTES``.
     A gzip-encoded body is decoded while it is read. The limit applies to its decoded size, and the bytes
     sent may exceed it only by deflate's overhead on incompressible input.
+
+    FastAPI solves dependencies only after it has read the body, so the route's security dependencies
+    are solved first here: an unauthenticated caller cannot make the server decompress anything.
     """
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
         is_parse_result = self.path_format.endswith("/parse-results")
+        authorization = get_dependant(
+            path=self.path_format, call=_accept_authorized_request, scope="function"
+        )
+        for depends in self.dependencies[::-1]:
+            authorization.dependencies.insert(
+                0, get_parameterless_sub_dependant(depends=depends, path=self.path_format)
+            )
+
+        async def authorize(request: Request) -> None:
+            async with AsyncExitStack() as stack:
+                solved = await solve_dependencies(
+                    request=request,
+                    dependant=authorization,
+                    dependency_overrides_provider=self.dependency_overrides_provider,
+                    async_exit_stack=stack,
+                    embed_body_fields=False,
+                )
+            if solved.errors:
+                raise RequestValidationError(solved.errors)
 
         async def handle_bounded_request(request: Request) -> Response:
             parse_result_limit = get_max_parse_result_bytes()
@@ -175,48 +242,29 @@ class DagParsingRoute(ExecutionAPIRoute):
                     detail=f"Unsupported Content-Encoding {encoding!r}",
                     headers={"Accept-Encoding": ACCEPTED_REQUEST_ENCODINGS},
                 )
-            max_sent = _get_max_gzip_bytes(limit) if encoding == "gzip" else limit
+            gzipped = encoding == "gzip"
             declared = request.headers.get("content-length", "")
-            if declared.isdigit() and int(declared) > max_sent:
-                raise _build_too_large_error(limit, size=int(declared) if encoding == "identity" else None)
-            decoder = _GzipBodyDecoder(limit) if encoding == "gzip" else None
-            body = bytearray()
-            sent = 0
-            try:
-                async for chunk in request.stream():
-                    sent += len(chunk)
-                    if sent > max_sent:
-                        raise _build_too_large_error(limit)
-                    if decoder is not None:
-                        decoder.feed(chunk)
-                    else:
-                        body += chunk
-            except ClientDisconnect as error:
-                # FastAPI reports a body it could not read as a bad request rather than a server error.
-                raise HTTPException(
-                    status.HTTP_400_BAD_REQUEST, detail="The client disconnected while sending the body"
-                ) from error
-            if decoder is None:
-                content, scope = bytes(body), request.scope
-            else:
-                content = decoder.finish()
+            if declared.isdigit() and int(declared) > (_get_max_gzip_bytes(limit) if gzipped else limit):
+                raise _build_too_large_error(limit, size=None if gzipped else int(declared))
+            await authorize(request)
+            pending = [await _read_bounded_body(request, limit=limit, gzipped=gzipped)]
+            scope = request.scope
+            if gzipped:
                 # The handler reads the decoded body, which these headers no longer describe.
                 scope = {
-                    **request.scope,
+                    **scope,
                     "headers": [
                         (name, value)
-                        for name, value in request.scope["headers"]
+                        for name, value in scope["headers"]
                         if name.lower() not in (b"content-encoding", b"content-length")
                     ],
                 }
-            replayed = False
 
             async def receive() -> Message:
-                nonlocal replayed
-                if replayed:
-                    return await request.receive()
-                replayed = True
-                return {"type": "http.request", "body": content, "more_body": False}
+                # Hand the body over rather than keep a reference to it for the whole request.
+                if pending:
+                    return {"type": "http.request", "body": pending.pop(), "more_body": False}
+                return await request.receive()
 
             response = await handler(Request(scope, receive))
             response.headers["Accept-Encoding"] = ACCEPTED_REQUEST_ENCODINGS

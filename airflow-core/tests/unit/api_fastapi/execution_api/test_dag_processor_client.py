@@ -51,7 +51,7 @@ from airflow.dag_processing.api_client import (
 )
 from airflow.dag_processing.api_requested_work import ExecutionAPIWorkSource
 from airflow.dag_processing.bundles.local import LocalDagBundle
-from airflow.dag_processing.manager import DagFileProcessorManager
+from airflow.dag_processing.manager import DagFileProcessorManager, _describe_oversized_result
 from airflow.dag_processing.parse_result_upload import GZIP_THRESHOLD_BYTES, encode_parse_result
 from airflow.jobs.job import Job
 from airflow.models.callback import DagProcessorCallback
@@ -355,6 +355,63 @@ def test_publication_over_16_mib_is_stored_with_the_32_mib_setting_over_http(
     stored = session.scalar(select(SerializedDagModel).where(SerializedDagModel.dag_id == dag.dag_id))
     assert len(stored.dag.task_dict) == 1800
     assert stored.dag.get_task("task_1799").doc_md == "x" * 10_000
+
+
+@pytest.mark.parametrize("compress", [False, True], ids=["plain", "gzip"])
+def test_replica_with_a_lower_limit_reports_the_limit_it_enforces_over_http(
+    api_url, provision_token, session, compress
+):
+    session.merge(DagBundleModel(name="bundle-a"))
+    session.commit()
+    with SDKDAG("over_1_mib", schedule=None) as dag:
+        for index in range(150):
+            EmptyOperator(task_id=f"task_{index}", doc_md="x" * 10_000)
+    dag.fileloc = "/worker/large.py"
+    dag.relative_fileloc = "large.py"
+    body = DagParseResultBody(
+        attempt_id=uuid7(),
+        dispatch_sequence=1,
+        bundle_name="bundle-a",
+        relative_fileloc="large.py",
+        parse_duration=0.1,
+        serialized_dags=[LazyDeserializedDAG.from_dag(dag).data],
+        source_codes=[{"source_code": "# large", "language": "python"}],
+        dag_source_indexes={dag.dag_id: 0},
+    )
+    with DagProcessorAPIClient(
+        base_url=api_url, token_file=provision_token(), hostname="processor-1"
+    ) as processor:
+        # The catalog comes from a replica already raised to 2 MiB, the publication reaches one still at 1 MiB.
+        with conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "2"}):
+            processor.register_job()
+            processor.get_bundles()
+        upload = encode_parse_result(
+            body,
+            compress=compress and processor.accepts_gzip_requests,
+            max_bytes=processor.max_parse_result_bytes,
+        )
+        assert upload.gzipped is compress
+        assert 1024 * 1024 < upload.decoded_size < 2 * 1024 * 1024
+        with (
+            conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "1"}),
+            pytest.raises(httpx2.HTTPStatusError) as refusal,
+        ):
+            processor.publish_parse_result(upload)
+
+    assert refusal.value.response.status_code == 413
+    detail = refusal.value.response.json()["detail"]
+    assert detail["limit"] == 1024 * 1024
+    # Only a plain body declares its decoded size; a gzip body is refused partway through decoding.
+    assert detail.get("size") == (None if compress else upload.decoded_size)
+    assert _describe_oversized_result(
+        refusal.value, upload.decoded_size, processor.max_parse_result_bytes
+    ) == (
+        f"its {upload.decoded_size} bytes exceed the API server's 1048576-byte publication limit, "
+        "set by [execution_api] max_dag_parse_result_size_mib, although another replica advertised "
+        "2097152 bytes; set the same limit on every API server replica"
+    )
+    assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+    assert session.get(DagModel, dag.dag_id) is None
 
 
 @pytest.mark.parametrize("kind", ["callbacks", "priority"])

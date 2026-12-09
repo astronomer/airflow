@@ -1269,6 +1269,14 @@ def make_receipt(upload):
         ("identity, GZIP", True),
         ("br;q=1, gzip;q=0.5", True),
         ("gzip;q=0", False),
+        ("gzip;q=0.0", False),
+        ("gzip;q=0.00", False),
+        ("gzip;q=0.000", False),
+        ("gzip; q=0.001", True),
+        ("gzip;q=1.000", True),
+        ("gzip;q=0.0001", False),
+        ("gzip;q=2", False),
+        ("gzip;q=", False),
         ("identity", False),
         ("", False),
     ],
@@ -1277,21 +1285,24 @@ def test_reads_whether_the_server_accepts_gzip_requests(header, accepted):
     assert api_client.is_gzip_accepted(header) is accepted
 
 
-def test_learns_gzip_support_from_responses_that_state_it(make_client, make_registration_response):
+@pytest.mark.parametrize("catalog_accepts", [True, False])
+def test_only_the_bundle_catalog_sets_gzip_support(make_client, make_registration_response, catalog_accepts):
+    stated, contrary = ("gzip", "identity") if catalog_accepts else ("identity", "gzip")
     client, _ = make_client(
         make_registration_response(),
-        httpx2.Response(200, json=[], headers={"Accept-Encoding": "gzip"}),
-        httpx2.Response(200, json={"state": "running"}),
-        httpx2.Response(200, json=[], headers={"Accept-Encoding": "identity"}),
+        httpx2.Response(200, json=[], headers={"Accept-Encoding": stated}),
+        httpx2.Response(200, json={"state": "running"}, headers={"Accept-Encoding": contrary}),
+        httpx2.Response(200, json=[]),
     )
     client.register_job()
     assert not client.accepts_gzip_requests
 
     client.get_bundles()
-    assert client.accepts_gzip_requests
-    # Routes that do not decode request bodies say nothing, which leaves what was learned.
+    assert client.accepts_gzip_requests is catalog_accepts
+    # Another Execution API route, or a proxy in front of it, says nothing about the parsing routes.
     client.heartbeat()
-    assert client.accepts_gzip_requests
+    assert client.accepts_gzip_requests is catalog_accepts
+    # A catalog without the header comes from a server that does not decode gzip.
     client.get_bundles()
     assert not client.accepts_gzip_requests
 

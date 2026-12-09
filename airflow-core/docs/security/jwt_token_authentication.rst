@@ -631,14 +631,31 @@ this size in memory several times over while it validates and stores it, so rais
 far as your largest Dag files need, and size API server memory for the number of large results that
 can arrive at once.
 
+Raising the limit only helps processors that read it. Processors of the same Airflow version as the
+API server read the advertised limit and check each result against it before sending. They encode the
+whole result first, so they also need memory for the largest result they may send.
+
+A large result can take longer to store than ``[workers] execution_api_timeout`` (5 seconds by
+default) allows, even when its gzip-compressed upload is small. The API server decodes, validates and
+stores the full JSON, and that work grows with the decoded size, not the bytes sent. When the
+processor's request times out, the processor sends the result again. The API server answers the resend
+from the receipt of the first request if that request committed, so the Dag is stored only once, but
+the resend costs the server another read of the body. If you raise the limit, raise
+``[workers] execution_api_timeout`` for Dag processors as well, so that the first request can finish.
+
 To raise the limit across several API server replicas, set the new value on every replica and
 restart them. Processors use the new limit from their next catalog read. Until then they keep
 checking results against the old limit.
 
-If a processor sends a result to a replica with a lower limit, that replica refuses it. The file
-then shows an import error until it is parsed again on a replica with the higher limit. To lower the
-limit, change it on every replica the same way. Results between the two limits fail as import
-errors from then on.
+While replicas disagree, a processor can read a higher limit from one replica's catalog and send a
+result to a replica with a lower limit. That replica refuses the result, and the import error names
+the result's size and the limit of the replica that refused it. The file shows that error until it is
+parsed again and its result reaches a replica with the higher limit. To lower the limit, change it on
+every replica the same way. Results between the two limits fail as import errors from then on.
+
+If a proxy in front of the API servers limits request sizes, it applies to the compressed bytes
+sent, not to the decoded result. A result it refuses gets an import error that says only that the API
+server or a proxy refused it as too large.
 
 Isolated deployment example
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^

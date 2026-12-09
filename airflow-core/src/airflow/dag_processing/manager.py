@@ -148,6 +148,34 @@ def _is_rejected_content(status_code: int, reason: str | None) -> bool:
     return status_code in (413, 422) or (status_code in (403, 409) and reason in _REJECTED_CONTENT_REASONS)
 
 
+def _describe_oversized_result(error: httpx2.HTTPStatusError, size: int, advertised_limit: int) -> str:
+    """
+    Say why the API refused a result as too large, naming the limit of the replica that refused it.
+
+    Replicas can enforce different limits while a change rolls out, so the limit the processor read from
+    another replica's catalog may not be the one that applied. A proxy, or a server that does not say
+    which limit it enforces, gets a generic reason.
+    """
+    try:
+        payload = error.response.json()
+    except ValueError:
+        payload = None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    limit = detail.get("limit") if isinstance(detail, dict) else None
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        return f"the API server, or a proxy in front of it, refused its {size} bytes as too large (HTTP 413)"
+    reason = (
+        f"its {size} bytes exceed the API server's {limit}-byte publication limit, "
+        "set by [execution_api] max_dag_parse_result_size_mib"
+    )
+    if limit < advertised_limit:
+        reason += (
+            f", although another replica advertised {advertised_limit} bytes; "
+            "set the same limit on every API server replica"
+        )
+    return reason
+
+
 def _compute_retry_delay(attempts: int) -> float:
     """Seconds to wait after the given number of failed sends, using the Execution API retry bounds."""
     return min(
@@ -2173,11 +2201,17 @@ class DagFileProcessorManager(LoggingMixin):
                 ):
                     self.log.warning("The API server rejected the parsing result for %s", file)
                     status_code = status_error.response.status_code
-                    detail = f"HTTP {status_code}: {reason}" if reason else f"HTTP {status_code}"
-                    if reason == "invalid_dag":
-                        message = status_error.response.json()["detail"].get("message")
-                        if isinstance(message, str):
-                            detail += f": {message}"
+                    if status_code == 413:
+                        rejection = _describe_oversized_result(
+                            status_error, pending.upload.decoded_size, self.api_client.max_parse_result_bytes
+                        )
+                    else:
+                        detail = f"HTTP {status_code}: {reason}" if reason else f"HTTP {status_code}"
+                        if reason == "invalid_dag":
+                            message = status_error.response.json()["detail"].get("message")
+                            if isinstance(message, str):
+                                detail += f": {message}"
+                        rejection = f"the API server rejected it ({detail})"
                     self.work_source.attempt_finished(pending.upload.attempt_id)
                     self._dispatch_sequence += 1
                     try:
@@ -2190,7 +2224,7 @@ class DagFileProcessorManager(LoggingMixin):
                             parse_duration=pending.upload.parse_duration,
                             stat=pending.stat,
                             refresh_generation=pending.refresh_generation,
-                            reason=f"the API server rejected it ({detail})",
+                            reason=rejection,
                         )
                     except ValidationError:
                         self.log.exception("Unable to report rejected parsing result for %s", file)

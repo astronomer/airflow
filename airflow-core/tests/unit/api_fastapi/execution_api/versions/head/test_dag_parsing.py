@@ -18,17 +18,21 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gzip
 import json
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta
 from threading import Barrier, Event
+from typing import Any, ClassVar
 from unittest import mock
 from uuid import UUID
 
 import pytest
 from fastapi import APIRouter, FastAPI, Request
+from pydantic import BaseModel, model_validator
 from sqlalchemy import delete, event, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -43,7 +47,12 @@ from airflow.api_fastapi.execution_api.datamodels.dag_parsing import (
     ProcessorWorkItem,
 )
 from airflow.api_fastapi.execution_api.datamodels.taskinstance import DagRun, TaskInstance, TIRunContext
-from airflow.api_fastapi.execution_api.datamodels.token import DagProcessorClaims, DagProcessorToken
+from airflow.api_fastapi.execution_api.datamodels.token import (
+    DagProcessorClaims,
+    DagProcessorToken,
+    TIClaims,
+    TIToken,
+)
 from airflow.api_fastapi.execution_api.routes.dag_parsing import (
     DagParsingRoute,
     _compute_payload_hash,
@@ -51,7 +60,7 @@ from airflow.api_fastapi.execution_api.routes.dag_parsing import (
     get_bundles,
     get_max_parse_result_bytes,
 )
-from airflow.api_fastapi.execution_api.security import require_auth
+from airflow.api_fastapi.execution_api.security import _jwt_bearer, require_auth
 from airflow.api_fastapi.execution_api.versions import bundle
 from airflow.callbacks.callback_requests import (
     DagCallbackRequest,
@@ -591,12 +600,14 @@ def pad_to(body, size):
     autospec=True,
     return_value=10,
 )
-@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
-def test_rejects_a_parse_result_over_the_limit_before_reading_it(limit, client, session, job, body, chunked):
+@pytest.mark.parametrize("undeclared", [False, True], ids=["declared", "undeclared"])
+def test_rejects_a_parse_result_over_the_limit_before_reading_it(
+    limit, client, session, job, body, undeclared
+):
     content = json.dumps(body).encode()
     response = client.post(
         f"/execution/jobs/{job.id}/parse-results",
-        content=iter([content]) if chunked else content,
+        content=iter([content]) if undeclared else content,
         headers={"Content-Type": "application/json"},
     )
     assert response.status_code == 413, response.json()
@@ -605,16 +616,16 @@ def test_rejects_a_parse_result_over_the_limit_before_reading_it(limit, client, 
 
 @conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "32"})
 @mock.patch("airflow.api_fastapi.execution_api.routes.dag_parsing.MAX_PUBLICATION_BYTES", 10)
-@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
-def test_inventory_keeps_its_limit_when_parse_results_are_raised(client, session, job, chunked):
+@pytest.mark.parametrize("undeclared", [False, True], ids=["declared", "undeclared"])
+def test_inventory_keeps_its_limit_when_parse_results_are_raised(client, session, job, undeclared):
     content = json.dumps({"files": ["a.py"]}).encode()
     response = client.post(
         f"/execution/jobs/{job.id}/bundles/bundle/inventory",
-        content=iter([content]) if chunked else content,
+        content=iter([content]) if undeclared else content,
         headers={"Content-Type": "application/json"},
     )
     assert response.status_code == 413, response.json()
-    assert response.json()["detail"].endswith("exceeds the 10-byte limit")
+    assert response.json()["detail"]["limit"] == 10
     assert session.scalar(select(DagProcessorPublicationReceipt)) is None
 
 
@@ -622,18 +633,18 @@ def test_inventory_keeps_its_limit_when_parse_results_are_raised(client, session
 @pytest.mark.parametrize(
     ("offset", "accepted"), [(-1, True), (0, True), (1, False)], ids=["below", "at", "above"]
 )
-@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
+@pytest.mark.parametrize("undeclared", [False, True], ids=["declared", "undeclared"])
 @pytest.mark.parametrize("gzipped", [False, True], ids=["plain", "gzip"])
 def test_configured_limit_applies_to_the_decoded_parse_result(
-    client, session, job, body, gzipped, chunked, offset, accepted
+    client, session, job, body, gzipped, undeclared, offset, accepted
 ):
     content = pad_to(body, MIB + offset)
     if gzipped:
-        response = post_gzip(client, job, body, chunked=chunked)
+        response = post_gzip(client, job, body, undeclared=undeclared)
     else:
         response = client.post(
             f"/execution/jobs/{job.id}/parse-results",
-            content=iter([content]) if chunked else content,
+            content=iter([content]) if undeclared else content,
             headers={"Content-Type": "application/json"},
         )
 
@@ -643,12 +654,29 @@ def test_configured_limit_applies_to_the_decoded_parse_result(
         return
     assert response.status_code == 413, response.json()
     expected = {
-        (False, False): f"Request body of {MIB + 1} bytes exceeds the {MIB}-byte limit",
-        (False, True): f"Request body exceeds the {MIB}-byte limit",
-        (True, False): f"Decoded request body exceeds the {MIB}-byte limit",
-        (True, True): f"Decoded request body exceeds the {MIB}-byte limit",
+        (False, False): {
+            "reason": "too_large",
+            "message": f"Request body of {MIB + 1} bytes exceeds the {MIB}-byte limit",
+            "limit": MIB,
+            "size": MIB + 1,
+        },
+        (False, True): {
+            "reason": "too_large",
+            "message": f"Request body exceeds the {MIB}-byte limit",
+            "limit": MIB,
+        },
+        (True, False): {
+            "reason": "too_large",
+            "message": f"Decoded request body exceeds the {MIB}-byte limit",
+            "limit": MIB,
+        },
+        (True, True): {
+            "reason": "too_large",
+            "message": f"Decoded request body exceeds the {MIB}-byte limit",
+            "limit": MIB,
+        },
     }
-    assert response.json()["detail"] == expected[gzipped, chunked]
+    assert response.json()["detail"] == expected[gzipped, undeclared]
     assert session.scalar(select(DagProcessorPublicationReceipt)) is None
 
 
@@ -679,18 +707,19 @@ def test_parse_result_limit_must_be_positive():
         get_max_parse_result_bytes()
 
 
-def post_gzip(client, job, body, *, content=None, chunked=False, level=1):
+def post_gzip(client, job, body, *, content=None, undeclared=False, level=1):
     content = content if content is not None else gzip.compress(json.dumps(body).encode(), level, mtime=0)
     return client.post(
         f"/execution/jobs/{job.id}/parse-results",
-        content=iter([content[: len(content) // 2], content[len(content) // 2 :]]) if chunked else content,
+        # TestClient joins an iterator into one message; it only drops Content-Length.
+        content=iter([content]) if undeclared else content,
         headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
     )
 
 
-@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
-def test_gzip_publication_has_the_receipt_of_its_plain_json(client, session, job, body, chunked):
-    compressed = post_gzip(client, job, body, chunked=chunked)
+@pytest.mark.parametrize("undeclared", [False, True], ids=["declared", "undeclared"])
+def test_gzip_publication_has_the_receipt_of_its_plain_json(client, session, job, body, undeclared):
+    compressed = post_gzip(client, job, body, undeclared=undeclared)
     assert compressed.status_code == 200, compressed.json()
     assert compressed.headers["Accept-Encoding"] == "gzip"
     assert session.scalar(select(SerializedDagModel)).dag_id == "published"
@@ -724,9 +753,11 @@ def test_gzip_may_exceed_the_limit_on_the_wire_for_a_body_within_it(client, job,
     autospec=True,
     return_value=100,
 )
-@pytest.mark.parametrize("chunked", [False, True], ids=["declared", "chunked"])
-def test_gzip_body_over_the_wire_bound_is_refused_before_it_is_decoded(bound, client, session, job, chunked):
-    response = post_gzip(client, job, {}, content=b"\0" * 101, chunked=chunked)
+@pytest.mark.parametrize("undeclared", [False, True], ids=["declared", "undeclared"])
+def test_gzip_body_over_the_wire_bound_is_refused_before_it_is_decoded(
+    bound, client, session, job, undeclared
+):
+    response = post_gzip(client, job, {}, content=b"\0" * 101, undeclared=undeclared)
     assert response.status_code == 413, response.json()
     assert session.scalar(select(DagProcessorPublicationReceipt)) is None
 
@@ -793,6 +824,170 @@ def test_client_disconnect_during_the_body_is_a_bad_request():
     asyncio.run(app(scope, receive, send))
 
     assert sent[0]["status"] == 400
+
+
+@pytest.mark.parametrize("failure", ["authentication", "token_scope"])
+@mock.patch("airflow.api_fastapi.execution_api.routes.dag_parsing._GzipBodyDecoder", autospec=True)
+def test_unauthorized_request_is_refused_before_its_body_is_decoded(decoder, client, exec_app, body, failure):
+    exec_app.dependency_overrides.pop(require_auth, None)
+    headers = {"Content-Type": "application/json", "Content-Encoding": "gzip"}
+    if failure == "authentication":
+        headers["Authorization"] = ""
+    else:
+        exec_app.dependency_overrides[_jwt_bearer] = lambda: TIToken(
+            id=uuid7(), claims=TIClaims(scope="execution")
+        )
+
+    response = client.post(
+        "/execution/jobs/1/parse-results",
+        content=gzip.compress(json.dumps(body).encode(), mtime=0),
+        headers=headers,
+    )
+
+    assert response.status_code == (401 if failure == "authentication" else 403), response.json()
+    decoder.assert_not_called()
+
+
+class _TrackedBuffer(bytearray):
+    """A body accumulator whose collection a test can observe, as ``bytearray`` cannot be weakly referenced."""
+
+    created: ClassVar[list[weakref.ref]] = []
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        _TrackedBuffer.created.append(weakref.ref(self))
+
+
+class _ValidationProbe(BaseModel):
+    """Count the body accumulators still alive when FastAPI starts validating the request body."""
+
+    live_buffers: ClassVar[list[int]] = []
+    payload: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _count_live_buffers(cls, data: Any) -> Any:
+        cls.live_buffers.append(sum(ref() is not None for ref in _TrackedBuffer.created))
+        return data
+
+
+@mock.patch("airflow.api_fastapi.execution_api.routes.dag_parsing.bytearray", _TrackedBuffer, create=True)
+@pytest.mark.parametrize("gzipped", [False, True], ids=["plain", "gzip"])
+def test_only_the_body_is_live_when_validation_starts(gzipped):
+    _TrackedBuffer.created.clear()
+    _ValidationProbe.live_buffers.clear()
+    app = FastAPI()
+    router = APIRouter(route_class=DagParsingRoute)
+
+    @router.post("/echo")
+    def echo(body: _ValidationProbe) -> dict[str, int]:
+        return {"size": len(body.payload)}
+
+    app.include_router(router)
+    content = json.dumps({"payload": "x" * 10_000}).encode()
+    headers = [(b"content-type", b"application/json")]
+    if gzipped:
+        content = gzip.compress(content, mtime=0)
+        headers.append((b"content-encoding", b"gzip"))
+    status_code, response = asyncio.run(
+        send_asgi_request(app, "/echo", [content[:10], content[10:]], headers=headers)
+    )
+
+    assert status_code == 200, response
+    assert response == {"size": 10_000}
+    assert _TrackedBuffer.created
+    assert _ValidationProbe.live_buffers == [0]
+
+
+async def send_asgi_request(app, path, chunks, *, headers=(), unread=None):
+    """Send ``chunks`` as separate ASGI body messages, unlike TestClient, which joins them into one."""
+    messages = [{"type": "http.request", "body": chunk, "more_body": True} for chunk in chunks]
+    messages[-1]["more_body"] = False
+    sent = []
+
+    async def receive():
+        if messages:
+            return messages.pop(0)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [*headers],
+        "http_version": "1.1",
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "client": ("testclient", 1),
+    }
+    await app(scope, receive, send)
+    if unread is not None:
+        unread.append(len(messages))
+    return sent[0]["status"], json.loads(b"".join(message.get("body", b"") for message in sent[1:]))
+
+
+def publish_in_messages(client, job, content, *, gzipped, chunk_size, unread=None):
+    headers = [(b"content-type", b"application/json")]
+    if gzipped:
+        headers.append((b"content-encoding", b"gzip"))
+    chunks = [content[start : start + chunk_size] for start in range(0, len(content), chunk_size)]
+    assert len(chunks) > 2
+    path = f"/execution/jobs/{job.id}/parse-results"
+    request = functools.partial(send_asgi_request, client.app, path, chunks, headers=headers, unread=unread)
+    return client.portal.call(request)
+
+
+def test_gzip_body_split_across_messages_is_published(client, session, job, body):
+    packed = gzip.compress(json.dumps(body).encode(), mtime=0)
+
+    # Seven-byte messages split the gzip header and every deflate block across messages.
+    status_code, response = publish_in_messages(client, job, packed, gzipped=True, chunk_size=7)
+
+    assert status_code == 200, response
+    assert session.scalar(select(SerializedDagModel)).dag_id == "published"
+    assert session.scalar(select(DagProcessorPublicationReceipt)).attempt_id == UUID(body["attempt_id"])
+
+
+@conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "1"})
+@pytest.mark.parametrize("gzipped", [False, True], ids=["plain", "gzip"])
+def test_body_at_the_decoded_limit_is_published_from_many_messages(client, session, job, body, gzipped):
+    content = pad_to(body, MIB)
+    if gzipped:
+        content = gzip.compress(content, mtime=0)
+
+    status_code, response = publish_in_messages(
+        client, job, content, gzipped=gzipped, chunk_size=64 * 1024 if not gzipped else 100
+    )
+
+    assert status_code == 200, response
+    assert session.scalar(select(DagProcessorPublicationReceipt)) is not None
+
+
+@conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "1"})
+@pytest.mark.parametrize("gzipped", [False, True], ids=["plain", "gzip"])
+def test_body_crossing_the_limit_on_a_later_message_is_refused(client, session, job, body, gzipped):
+    content = pad_to(body, 2 * MIB)
+    if gzipped:
+        content = gzip.compress(content, mtime=0)
+    unread: list[int] = []
+
+    status_code, response = publish_in_messages(
+        client, job, content, gzipped=gzipped, chunk_size=64 * 1024 if not gzipped else 100, unread=unread
+    )
+
+    assert status_code == 413, response
+    assert response["detail"]["reason"] == "too_large"
+    assert response["detail"]["limit"] == MIB
+    # The limit was crossed partway through, and the messages after it were never read.
+    assert unread[0] > 0
+    assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+    assert session.scalar(select(SerializedDagModel)) is None
 
 
 @pytest.mark.parametrize(

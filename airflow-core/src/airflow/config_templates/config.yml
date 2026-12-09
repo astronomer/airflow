@@ -2494,7 +2494,9 @@ execution_api:
 
         Each API server worker can hold a parse result of this size in memory several times over while
         it validates and stores it, so raise it only as far as your largest Dag files need and size
-        worker memory accordingly. Set the same value on every API server replica.
+        worker memory accordingly. Set the same value on every API server replica. Storing a large
+        result can take longer than ``[workers] execution_api_timeout``, even when its compressed upload
+        is small, so raise that timeout for Dag processors as well.
       type: integer
       example: "32"
       default: "16"

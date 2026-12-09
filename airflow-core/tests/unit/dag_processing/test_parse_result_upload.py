@@ -63,6 +63,7 @@ def test_encodes_once_compressing_only_large_results_gzip_shrinks(source, compre
     assert upload.gzipped is gzipped
     assert upload.content == (gzip.compress(plain, compresslevel=1, mtime=0) if gzipped else plain)
     assert upload.get_json() == plain
+    assert upload.decoded_size == len(plain)
     assert upload.decode() == body
     assert (
         upload.attempt_id,

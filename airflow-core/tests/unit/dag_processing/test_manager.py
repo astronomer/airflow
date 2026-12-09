@@ -9162,7 +9162,6 @@ def test_publication_sends_every_ready_result_within_the_loop_budget():
     [
         (make_status_error(409, "dag_owned_by_another_bundle"), "HTTP 409: dag_owned_by_another_bundle"),
         (make_status_error(403, "plugin_not_granted"), "HTTP 403: plugin_not_granted"),
-        (make_status_error(413), "HTTP 413"),
         (make_status_error(422), "HTTP 422"),
         (
             make_status_error(422, "invalid_dag", message="Unknown role: missing_role"),
@@ -9200,6 +9199,70 @@ def test_result_the_api_refuses_is_replaced_by_an_import_error(error, message):
     assert manager._file_stats[file].num_dags == 0
     assert manager._file_stats[file].import_errors == 1
     assert get_api_work_source(manager)._pending_work_acks == [("priority", work)]
+
+
+def make_too_large_error(**response_kwargs) -> httpx2.HTTPStatusError:
+    response = httpx2.Response(
+        413, request=httpx2.Request("POST", "http://api/execution/"), **response_kwargs
+    )
+    return httpx2.HTTPStatusError("Too large", request=response.request, response=response)
+
+
+ENFORCED_LIMIT_REASON = (
+    "its {size} bytes exceed the API server's 16777216-byte publication limit, "
+    "set by [execution_api] max_dag_parse_result_size_mib"
+)
+PROXY_REASON = "the API server, or a proxy in front of it, refused its {size} bytes as too large (HTTP 413)"
+
+
+@conf_vars({("workers", "execution_api_retries"): "1"})
+@pytest.mark.parametrize(
+    ("advertised", "error", "expected"),
+    [
+        pytest.param(
+            32 * 1024 * 1024,
+            make_too_large_error(json={"detail": {"reason": "too_large", "limit": 16 * 1024 * 1024}}),
+            ENFORCED_LIMIT_REASON + ", although another replica advertised 33554432 bytes; "
+            "set the same limit on every API server replica",
+            id="replica-with-a-lower-limit",
+        ),
+        pytest.param(
+            16 * 1024 * 1024,
+            make_too_large_error(
+                json={"detail": {"reason": "too_large", "limit": 16 * 1024 * 1024, "size": 17 * 1024 * 1024}}
+            ),
+            ENFORCED_LIMIT_REASON,
+            id="advertised-limit",
+        ),
+        pytest.param(
+            32 * 1024 * 1024,
+            make_too_large_error(text="<html>413 Request Entity Too Large</html>"),
+            PROXY_REASON,
+            id="proxy",
+        ),
+        pytest.param(
+            32 * 1024 * 1024,
+            make_too_large_error(json={"detail": "Request body exceeds 16 MiB"}),
+            PROXY_REASON,
+            id="unstructured-detail",
+        ),
+    ],
+)
+def test_result_refused_as_too_large_reports_the_limit_that_applied(advertised, error, expected):
+    client = mock.create_autospec(DagProcessorAPIClient, instance=True)
+    client.max_parse_result_bytes = advertised
+    client.publish_parse_result.side_effect = [error, None]
+    manager = create_manager(max_runs=1, api_client=client)
+    file = _get_file_infos(["a.py"])[0]
+    original = _make_pending_publication(file)
+    manager._pending_publications[file] = original
+
+    manager._publish_pending_results()
+
+    report = client.publish_parse_result.call_args_list[1].args[0].decode()
+    reason = expected.format(size=original.upload.decoded_size)
+    assert report.import_errors == {"a.py": f"The parsing result was not published: {reason}."}
+    assert manager._file_stats[file].import_errors == 1
 
 
 @conf_vars({("workers", "execution_api_retries"): "1"})

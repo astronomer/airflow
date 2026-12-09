@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -118,6 +119,10 @@ class DagProcessorJobAlreadyRunning(RuntimeError):
     """The session's previous Job has not completed or stopped heartbeating yet."""
 
 
+_QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
+"""An RFC 9110 qvalue."""
+
+
 def get_error_reason(error: httpx2.HTTPStatusError) -> str | None:
     try:
         payload = error.response.json()
@@ -128,11 +133,19 @@ def get_error_reason(error: httpx2.HTTPStatusError) -> str | None:
 
 
 def is_gzip_accepted(accept_encoding: str) -> bool:
-    """Whether an ``Accept-Encoding`` response header (RFC 7694) lists gzip for request bodies."""
+    """
+    Whether an ``Accept-Encoding`` response header (RFC 7694) lists gzip for request bodies.
+
+    A weight of zero, however written, refuses gzip; so does a malformed one, since plain JSON always works.
+    """
     for item in accept_encoding.split(","):
         coding, *params = (part.strip().lower() for part in item.split(";"))
-        if coding == "gzip":
-            return "q=0" not in params and "q=0.0" not in params
+        if coding != "gzip":
+            continue
+        weights = [param.removeprefix("q=") for param in params if param.startswith("q=")]
+        if not weights:
+            return True
+        return _QVALUE.fullmatch(weights[0]) is not None and float(weights[0]) > 0
     return False
 
 
@@ -236,10 +249,6 @@ class DagProcessorAPIClient(Client):
         self._accepts_gzip_requests = False
         self._max_parse_result_bytes = MAX_PUBLICATION_BYTES
         super().__init__(base_url=base_url, token="", **kwargs)
-        self.event_hooks = {
-            **self.event_hooks,
-            "response": [self._record_accepted_encodings, *self.event_hooks["response"]],
-        }
 
     @property
     def registration_id(self) -> UUID:
@@ -258,9 +267,10 @@ class DagProcessorAPIClient(Client):
         """
         Whether the API server last said it decodes gzip request bodies.
 
-        Servers that decode them list gzip in an ``Accept-Encoding`` response header on the Dag parsing
-        endpoints, which the processor calls before it publishes any result. A server without support
-        never sends it, so results stay plain JSON.
+        Servers that decode them list gzip in an ``Accept-Encoding`` header on the bundle catalog, which
+        the processor reads before it publishes any result. Other responses, including those from other
+        Execution API routes or a proxy, never change it. A server without support never sends it, so
+        results stay plain JSON.
         """
         return self._accepts_gzip_requests
 
@@ -272,10 +282,6 @@ class DagProcessorAPIClient(Client):
         The processor reads the catalog before it publishes any result and again on each bundle refresh.
         """
         return self._max_parse_result_bytes
-
-    def _record_accepted_encodings(self, response: httpx2.Response) -> None:
-        if (accept_encoding := response.headers.get("Accept-Encoding")) is not None:
-            self._accepts_gzip_requests = is_gzip_accepted(accept_encoding)
 
     @contextmanager
     def use_bundle(self, bundle_name: str) -> Iterator[DagProcessorAPIClient]:
@@ -580,6 +586,7 @@ class DagProcessorAPIClient(Client):
             timeout=self._get_response_timeout(),
         )
         self._max_parse_result_bytes = get_max_parse_result_bytes(response)
+        self._accepts_gzip_requests = is_gzip_accepted(response.headers.get("Accept-Encoding", ""))
         return [DagBundleStateResponse.model_validate(item) for item in response.json()]
 
     @property

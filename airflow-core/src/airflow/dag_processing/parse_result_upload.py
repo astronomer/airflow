@@ -63,6 +63,7 @@ class ParseResultUpload:
     parse_duration: float
     content: bytes = attrs.field(repr=False)
     gzipped: bool
+    decoded_size: int
 
     def get_json(self) -> bytes:
         """Return the body as plain JSON, for a server that does not accept compressed requests."""
@@ -81,8 +82,9 @@ def encode_parse_result(
     A large result is compressed when ``compress`` is set and gzip makes it smaller.
     """
     encoded = body.__pydantic_serializer__.to_json(body)
-    if len(encoded) > max_bytes:
-        raise PublicationTooLargeError(len(encoded), max_bytes)
+    decoded_size = len(encoded)
+    if decoded_size > max_bytes:
+        raise PublicationTooLargeError(decoded_size, max_bytes)
     gzipped = False
     if compress and len(encoded) >= GZIP_THRESHOLD_BYTES:
         packed = gzip.compress(encoded, compresslevel=GZIP_LEVEL, mtime=0)
@@ -98,4 +100,5 @@ def encode_parse_result(
         parse_duration=body.parse_duration,
         content=encoded,
         gzipped=gzipped,
+        decoded_size=decoded_size,
     )
