@@ -1296,6 +1296,27 @@ def test_learns_gzip_support_from_responses_that_state_it(make_client, make_regi
     assert not client.accepts_gzip_requests
 
 
+@pytest.mark.parametrize(
+    ("header", "limit"),
+    [
+        pytest.param(str(32 * 1024 * 1024), 32 * 1024 * 1024, id="advertised"),
+        pytest.param(None, 16 * 1024 * 1024, id="missing"),
+        pytest.param("0", 16 * 1024 * 1024, id="zero"),
+        pytest.param("32 MiB", 16 * 1024 * 1024, id="malformed"),
+    ],
+)
+def test_reads_the_parse_result_limit_from_the_bundle_catalog(
+    make_client, make_registration_response, header, limit
+):
+    headers = {"Airflow-Max-Parse-Result-Bytes": header} if header is not None else {}
+    client, _ = make_client(make_registration_response(), httpx2.Response(200, json=[], headers=headers))
+    client.register_job()
+    assert client.max_parse_result_bytes == 16 * 1024 * 1024
+
+    client.get_bundles()
+    assert client.max_parse_result_bytes == limit
+
+
 @pytest.mark.parametrize(("compressed", "server_accepts"), [(True, True), (True, False), (False, True)])
 def test_publishes_compressed_uploads_only_to_servers_that_accept_them(
     make_client, make_registration_response, compressed, server_accepts

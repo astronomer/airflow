@@ -17,11 +17,12 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from unittest import mock
 
 import httpx2
 from uuid6 import uuid7
 
-from airflow.api_fastapi.execution_api.datamodels.dag_parsing import ProcessorWorkItem
+from airflow.api_fastapi.execution_api.datamodels.dag_parsing import MAX_PUBLICATION_BYTES, ProcessorWorkItem
 from airflow.dag_processing.api_requested_work import ExecutionAPIWorkSource
 from airflow.dag_processing.manager import DagFileProcessorManager
 
@@ -33,6 +34,11 @@ if TYPE_CHECKING:
 def create_manager(*, api_client: DagProcessorAPIClient | None, **kwargs: Any) -> DagFileProcessorManager:
     if api_client is not None:
         kwargs["work_source"] = ExecutionAPIWorkSource(api_client)
+    if isinstance(api_client, mock.NonCallableMock) and not isinstance(
+        api_client.max_parse_result_bytes, int
+    ):
+        # An autospec client's properties are mocks; this one is compared with each result's size.
+        api_client.max_parse_result_bytes = MAX_PUBLICATION_BYTES
     return DagFileProcessorManager(api_client=api_client, **kwargs)
 
 

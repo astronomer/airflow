@@ -2209,6 +2209,8 @@ class DagFileProcessorManager(LoggingMixin):
     def _build_pending_publication(
         self, file: DagFileInfo, proc: BaseDagFileProcessorProcess, run_duration: float, stat: DagFileStat
     ) -> PendingDagPublication:
+        if self.api_client is None:
+            raise ValueError("API publication requires a client")
         source = proc.parse_source
         try:
             body = self._build_parse_result(file, proc, run_duration)
@@ -2220,11 +2222,17 @@ class DagFileProcessorManager(LoggingMixin):
             )
             reason = f"it is not a valid Dag publication ({details})"
         else:
-            accepts_gzip = self.api_client is not None and self.api_client.accepts_gzip_requests
             try:
-                upload = encode_parse_result(body, compress=accepts_gzip)
-            except PublicationTooLargeError:
-                reason = f"it exceeds the {MAX_PUBLICATION_BYTES // (1024 * 1024)} MiB publication limit"
+                upload = encode_parse_result(
+                    body,
+                    compress=self.api_client.accepts_gzip_requests,
+                    max_bytes=self.api_client.max_parse_result_bytes,
+                )
+            except PublicationTooLargeError as error:
+                reason = (
+                    f"its {error.size} bytes exceed the API server's {error.limit}-byte publication limit, "
+                    "set by [execution_api] max_dag_parse_result_size_mib"
+                )
             else:
                 return PendingDagPublication(
                     upload=upload, stat=stat, refresh_generation=source.refresh_generation

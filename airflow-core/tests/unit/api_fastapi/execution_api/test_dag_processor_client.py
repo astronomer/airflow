@@ -62,6 +62,7 @@ from airflow.models.dagbundle import DagBundleModel
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.team import Team
 from airflow.models.variable import Variable
+from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.sdk import DAG as SDKDAG, Variable as SDKVariable
 from airflow.sdk.api.client import Client
 from airflow.serialization.serialized_objects import LazyDeserializedDAG
@@ -308,6 +309,52 @@ def test_compressed_publication_survives_a_lost_acknowledgment_over_http(api_url
     stored = session.scalar(select(SerializedDagModel).where(SerializedDagModel.dag_id == dag.dag_id))
     assert stored.dag.doc_md == dag.doc_md
     assert session.scalar(select(DagProcessorPublicationReceipt)).accepted_at == receipt.accepted_at
+
+
+@pytest.mark.parametrize("compress", [False, True], ids=["plain", "gzip"])
+def test_publication_over_16_mib_is_stored_with_the_32_mib_setting_over_http(
+    api_url, provision_token, session, compress
+):
+    session.merge(DagBundleModel(name="bundle-a"))
+    session.commit()
+    with SDKDAG("over_16_mib", schedule=None) as dag:
+        for index in range(1800):
+            EmptyOperator(task_id=f"task_{index}", doc_md="x" * 10_000)
+    dag.fileloc = "/worker/large.py"
+    dag.relative_fileloc = "large.py"
+    body = DagParseResultBody(
+        attempt_id=uuid7(),
+        dispatch_sequence=1,
+        bundle_name="bundle-a",
+        relative_fileloc="large.py",
+        parse_duration=0.1,
+        serialized_dags=[LazyDeserializedDAG.from_dag(dag).data],
+        source_codes=[{"source_code": "# large", "language": "python"}],
+        dag_source_indexes={dag.dag_id: 0},
+    )
+    with (
+        conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "32"}),
+        DagProcessorAPIClient(
+            base_url=api_url, token_file=provision_token(), hostname="processor-1"
+        ) as processor,
+    ):
+        processor.register_job()
+        processor.get_bundles()
+        assert processor.max_parse_result_bytes == 32 * 1024 * 1024
+        upload = encode_parse_result(
+            body,
+            compress=compress and processor.accepts_gzip_requests,
+            max_bytes=processor.max_parse_result_bytes,
+        )
+        assert upload.gzipped is compress
+        assert 16 * 1024 * 1024 < len(upload.get_json()) < 32 * 1024 * 1024
+        receipt = processor.publish_parse_result(upload)
+
+    assert receipt.attempt_id == body.attempt_id
+    assert session.get(DagModel, dag.dag_id).relative_fileloc == "large.py"
+    stored = session.scalar(select(SerializedDagModel).where(SerializedDagModel.dag_id == dag.dag_id))
+    assert len(stored.dag.task_dict) == 1800
+    assert stored.dag.get_task("task_1799").doc_md == "x" * 10_000
 
 
 @pytest.mark.parametrize("kind", ["callbacks", "priority"])

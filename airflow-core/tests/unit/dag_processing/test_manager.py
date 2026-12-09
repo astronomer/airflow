@@ -9411,14 +9411,18 @@ def test_refused_import_error_report_is_not_replaced_again():
     assert manager._file_stats[file].num_dags == 0
 
 
-@mock.patch("airflow.dag_processing.parse_result_upload.MAX_PUBLICATION_BYTES", 1024 * 1024)
-@mock.patch("airflow.dag_processing.manager.MAX_PUBLICATION_BYTES", 1024 * 1024)
-def test_result_over_the_publication_limit_is_reported_without_sending_it():
+@pytest.mark.parametrize(
+    ("limit_mib", "doc_mib", "rejected"),
+    [(1, 1, True), (2, 2, True), (2, 1, False)],
+    ids=["over-1-mib", "over-2-mib", "within-2-mib"],
+)
+def test_result_is_checked_against_the_advertised_publication_limit(limit_mib, doc_mib, rejected):
     client = mock.create_autospec(DagProcessorAPIClient, instance=True)
+    client.max_parse_result_bytes = limit_mib * 1024 * 1024
     manager = create_manager(max_runs=1, api_client=client)
     file = _get_file_infos(["a.py"])[0]
     work = _claim_priority_parse(manager, file)
-    dag = SdkDAG("large", schedule=None, doc_md="x" * 1024 * 1024)
+    dag = SdkDAG("large", schedule=None, doc_md="x" * doc_mib * 1024 * 1024)
     dag.fileloc = "/worker/a.py"
     dag.relative_fileloc = "a.py"
     proc = mock.create_autospec(DagFileProcessorProcess, instance=True)
@@ -9435,15 +9439,24 @@ def test_result_over_the_publication_limit_is_reported_without_sending_it():
     manager.handle_parsing_result(file, proc)
 
     pending = manager._pending_publications[file]
-    assert pending.is_rejection_report
     report = pending.upload.decode()
+    client.publish_parse_result.assert_not_called()
+    if not rejected:
+        assert not pending.is_rejection_report
+        assert len(report.serialized_dags) == 1
+        return
+    assert pending.is_rejection_report
     assert report.serialized_dags == []
-    assert report.import_errors == {
-        "a.py": "The parsing result was not published: it exceeds the 1 MiB publication limit."
-    }
+    (message,) = report.import_errors.values()
+    size = int(re.search(r"its (\d+) bytes", message).group(1))
+    assert limit_mib * 1024 * 1024 < size < (limit_mib * 1024 + 4) * 1024
+    assert message == (
+        f"The parsing result was not published: its {size} bytes exceed the API server's "
+        f"{limit_mib * 1024 * 1024}-byte publication limit, "
+        "set by [execution_api] max_dag_parse_result_size_mib."
+    )
     assert report.result_unavailable
     assert get_api_work_source(manager)._pending_work_acks == [("priority", work)]
-    client.publish_parse_result.assert_not_called()
 
 
 @pytest.mark.parametrize("accepts_gzip", [False, True])
@@ -9478,7 +9491,7 @@ def test_result_is_encoded_once_and_resent_unchanged(clock, encode, accepts_gzip
     clock.return_value = 200
     manager._publish_pending_results()
 
-    encode.assert_called_once_with(mock.ANY, compress=accepts_gzip)
+    encode.assert_called_once_with(mock.ANY, compress=accepts_gzip, max_bytes=client.max_parse_result_bytes)
     assert upload.gzipped is accepts_gzip
     assert client.publish_parse_result.call_args_list == [mock.call(upload)] * 2
     assert upload.decode().serialized_dags[0]["dag"]["doc_md"] == "x" * GZIP_THRESHOLD_BYTES

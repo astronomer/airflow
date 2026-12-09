@@ -40,6 +40,11 @@ GZIP_LEVEL = 1
 class PublicationTooLargeError(ValueError):
     """The encoded result is over the decoded publication limit, so the API would refuse it."""
 
+    def __init__(self, size: int, limit: int) -> None:
+        super().__init__(f"The parse result is {size} bytes, over the {limit}-byte publication limit")
+        self.size = size
+        self.limit = limit
+
 
 @attrs.frozen
 class ParseResultUpload:
@@ -67,15 +72,17 @@ class ParseResultUpload:
         return DagParseResultBody.model_validate_json(self.get_json())
 
 
-def encode_parse_result(body: DagParseResultBody, *, compress: bool) -> ParseResultUpload:
+def encode_parse_result(
+    body: DagParseResultBody, *, compress: bool, max_bytes: int = MAX_PUBLICATION_BYTES
+) -> ParseResultUpload:
     """
-    Encode a result once; raise ``PublicationTooLargeError`` if its JSON is over the publication limit.
+    Encode a result once; raise ``PublicationTooLargeError`` if its JSON is over ``max_bytes``.
 
     A large result is compressed when ``compress`` is set and gzip makes it smaller.
     """
     encoded = body.__pydantic_serializer__.to_json(body)
-    if len(encoded) > MAX_PUBLICATION_BYTES:
-        raise PublicationTooLargeError(len(encoded))
+    if len(encoded) > max_bytes:
+        raise PublicationTooLargeError(len(encoded), max_bytes)
     gzipped = False
     if compress and len(encoded) >= GZIP_THRESHOLD_BYTES:
         packed = gzip.compress(encoded, compresslevel=GZIP_LEVEL, mtime=0)

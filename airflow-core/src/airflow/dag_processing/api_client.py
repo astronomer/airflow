@@ -35,8 +35,10 @@ from pydantic import TypeAdapter, ValidationError
 from uuid6 import uuid7
 
 from airflow.api_fastapi.execution_api.datamodels.dag_parsing import (
+    MAX_PARSE_RESULT_BYTES_HEADER,
     MAX_PROCESSOR_WORK_CLAIM_BUNDLES,
     MAX_PROCESSOR_WORK_CLAIM_LIMIT,
+    MAX_PUBLICATION_BYTES,
     DagBundleInventoryBody,
     DagBundleInventoryResponse,
     DagBundleStateResponse,
@@ -134,6 +136,18 @@ def is_gzip_accepted(accept_encoding: str) -> bool:
     return False
 
 
+def get_max_parse_result_bytes(response: httpx2.Response) -> int:
+    """
+    Read the parse-result limit a Dag parsing response advertises.
+
+    A missing or invalid header falls back to the default limit, ``MAX_PUBLICATION_BYTES``.
+    """
+    advertised = response.headers.get(MAX_PARSE_RESULT_BYTES_HEADER, "").strip()
+    if advertised.isdigit() and int(advertised) > 0:
+        return int(advertised)
+    return MAX_PUBLICATION_BYTES
+
+
 def _is_unsupported_encoding(error: httpx2.HTTPStatusError) -> bool:
     """
     Whether a server may have refused a compressed body because it cannot decode it.
@@ -220,6 +234,7 @@ class DagProcessorAPIClient(Client):
         self._claim_sequences: dict[str, int] = {}
         self._claim_group_starts: dict[str, int] = {}
         self._accepts_gzip_requests = False
+        self._max_parse_result_bytes = MAX_PUBLICATION_BYTES
         super().__init__(base_url=base_url, token="", **kwargs)
         self.event_hooks = {
             **self.event_hooks,
@@ -248,6 +263,15 @@ class DagProcessorAPIClient(Client):
         never sends it, so results stay plain JSON.
         """
         return self._accepts_gzip_requests
+
+    @property
+    def max_parse_result_bytes(self) -> int:
+        """
+        The decoded parse-result size the API server last said it accepts, from the bundle catalog.
+
+        The processor reads the catalog before it publishes any result and again on each bundle refresh.
+        """
+        return self._max_parse_result_bytes
 
     def _record_accepted_encodings(self, response: httpx2.Response) -> None:
         if (accept_encoding := response.headers.get("Accept-Encoding")) is not None:
@@ -555,6 +579,7 @@ class DagProcessorAPIClient(Client):
             retry=retry,
             timeout=self._get_response_timeout(),
         )
+        self._max_parse_result_bytes = get_max_parse_result_bytes(response)
         return [DagBundleStateResponse.model_validate(item) for item in response.json()]
 
     @property

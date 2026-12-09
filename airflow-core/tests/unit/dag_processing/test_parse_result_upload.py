@@ -88,11 +88,13 @@ def test_refuses_a_result_over_the_decoded_limit(compress):
     body = make_body("x" * GZIP_THRESHOLD_BYTES)
     size = len(body.model_dump_json().encode())
 
-    with mock.patch("airflow.dag_processing.parse_result_upload.MAX_PUBLICATION_BYTES", size - 1):
-        with pytest.raises(PublicationTooLargeError):
-            encode_parse_result(body, compress=compress)
-    with mock.patch("airflow.dag_processing.parse_result_upload.MAX_PUBLICATION_BYTES", size):
-        assert encode_parse_result(body, compress=compress).get_json() == body.model_dump_json().encode()
+    with pytest.raises(PublicationTooLargeError) as error:
+        encode_parse_result(body, compress=compress, max_bytes=size - 1)
+    assert (error.value.size, error.value.limit) == (size, size - 1)
+    assert (
+        encode_parse_result(body, compress=compress, max_bytes=size).get_json()
+        == body.model_dump_json().encode()
+    )
 
 
 @mock.patch.object(gzip, "compress", autospec=True)
