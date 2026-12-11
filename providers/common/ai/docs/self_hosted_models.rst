@@ -435,11 +435,10 @@ changes:
 - ``extra["model"]`` -- ``openai:<route>``, where ``<route>`` is the route
   name the gateway exposes for the model you want.
 
-Besides ``api_key`` and ``base_url``, the other keys in ``extra`` reach the
-provider class as constructor arguments, but there is no dedicated setting
-for custom headers. A gateway that authenticates with a bearer
-token works through this connection shape; one that requires additional
-custom headers does not.
+Only ``api_key`` and ``base_url`` reach the provider class -- there is no
+extension point for custom headers. A gateway that authenticates with a
+bearer token works through this connection shape; one that requires
+additional custom headers does not.
 
 You can validate this pattern locally with any OpenAI-compatible proxy that
 speaks bearer-token auth -- for example, LiteLLM's proxy mode running in
