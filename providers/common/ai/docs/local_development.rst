@@ -21,7 +21,8 @@ Develop and test AI tasks locally
 =================================
 
 Getting an agent's prompt and tools right takes many reruns. Do them in a
-notebook, with no Airflow running, then test the finished Dag without an API key.
+notebook, with no Airflow running, then run the finished task on your machine against
+a development database, with no Airflow database either, and test it without an API key.
 
 Iterate in a notebook
 ---------------------
@@ -82,6 +83,67 @@ and ``output_type`` keep their names, and any other agent argument, such as
 
 To keep prompt data on your machine while iterating, point ``my_llm`` at a model
 you serve yourself; see :ref:`howto/self_hosted_models`.
+
+Run one task on your machine
+----------------------------
+
+On an Airflow version that runs tasks without a database (see
+:ref:`apache-airflow:run-dags-locally:no-db`), you run one task of a Dag file in the shell,
+with nothing to set up first: no project, no ``airflow db migrate`` and nothing left behind. Point
+the agent at a development copy of what it works on, and give it only the changes it needs.
+
+This Dag has an agent work through support tickets in a SQLite database. It may read the
+``tickets`` table as it likes, and the one change it can make is to close an open ticket:
+
+.. exampleinclude:: /../../ai/src/airflow/providers/common/ai/example_dags/example_agent_local_run.py
+    :language: python
+    :start-after: [START howto_agent_local_run]
+    :end-before: [END howto_agent_local_run]
+
+Two toolsets decide what the agent can do:
+
+* ``SQLToolset`` gives it ``list_tables``, ``get_schema``, ``query`` and
+  ``check_query``, on the ``tickets`` table only. It is read-only unless you pass
+  ``allow_writes=True``: it refuses a ``query`` that writes, and tells the model why.
+  See :doc:`toolsets/sql`.
+* ``close_ticket`` is the one change the Dag permits. In a ``FunctionToolset`` a plain
+  function is a tool: the model reads its docstring as the tool's description and may
+  pass only the arguments in its signature, so it chooses which ticket to close, not
+  the statement that closes it. For a ticket that is not open the function raises
+  ``ModelRetry``, which the model reads and can act on.
+
+``seed_tickets`` is not a tool. It creates the table and three tickets, so that the agent has
+something to work on; delete ``tickets.db`` to start over.
+
+``HookToolset(SqliteHook(...), allowed_methods=["run"])`` would offer the hook's ``run``
+method, which runs any statement the model writes.
+
+Run it in an environment with Airflow, this provider with the ``sql`` extra, which ``SQLToolset``
+needs, and the SQLite provider installed. Swap ``openai`` for your model vendor's extra (see
+:doc:`model_providers`). Save the Dag as ``triage.py``, and give the run its two connections. The
+database's connection needs no credentials: ``tickets.db`` is relative to the directory you run the
+task from, and SQLite creates the file on the first run. The model's connection holds your key, as in
+:doc:`quickstart`:
+
+.. code-block:: bash
+
+    pip install "apache-airflow-providers-common-ai[sql,openai]" apache-airflow-providers-sqlite
+
+    export AIRFLOW_CONN_TICKETS_DB='{"conn_type": "sqlite", "host": "tickets.db"}'
+    export AIRFLOW_CONN_PYDANTICAI_DEFAULT='{"conn_type": "pydanticai", "password": "sk-...", "extra": {"model": "openai:gpt-5"}}'
+
+    airflow run triage.py --no-db --task seed_tickets
+    airflow run triage.py --no-db --task triage_tickets
+
+The second command runs the agent. The task's log, with every tool call the agent made, is shown
+on the terminal, because a run without a database keeps no log to read afterwards, and the closing
+lines show what the task returned. Check what it did in ``tickets.db``. Running the file as a script,
+``python triage.py --no-db --task triage_tickets``, does the same.
+
+The run uses ``AIRFLOW_CONN_*`` and ``AIRFLOW_VAR_*`` variables, and ignores any other Airflow setting
+in your shell, so a shell that is set up for a deployment never reaches the deployment's database or
+secrets backend. A task that asks a person for an approval (see :doc:`tool_approval`) fails: a run
+without a database cannot ask anyone, and the run says it refused to ask for human input.
 
 Test an agent task without calling a model
 ------------------------------------------

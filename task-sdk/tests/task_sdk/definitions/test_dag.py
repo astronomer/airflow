@@ -1525,6 +1525,10 @@ class TestDagRunMethod:
             debug=debug,
             keep_history=keep_history,
             retries=retries,
+            no_db=False,
+            state_file=None,
+            logical_date=None,
+            data_interval=None,
         )
 
     @mock.patch("airflow.sdk.definitions.dag.run_dag_file", autospec=True)
@@ -1556,6 +1560,10 @@ class TestDagRunMethod:
             debug=False,
             keep_history=True,
             retries=True,
+            no_db=False,
+            state_file=None,
+            logical_date=None,
+            data_interval=None,
         )
 
     @mock.patch("airflow.sdk.definitions.dag.run_dag_file", autospec=True)
@@ -1580,6 +1588,56 @@ class TestDagRunMethod:
             debug=False,
             keep_history=False,
             retries=True,
+            no_db=False,
+            state_file=None,
+            logical_date=None,
+            data_interval=None,
+        )
+
+    @mock.patch("airflow.sdk.definitions.dag.run_dag_file", autospec=True)
+    def test_run_hands_a_run_without_a_database_to_the_launcher(self, mock_run_dag_file, tmp_path):
+        dag = DAG("local_dag", schedule=None, start_date=DEFAULT_DATE)
+
+        dag.run(task_ids=["total"], no_db=True, state_file=tmp_path / "state.json", keep_task_state=True)
+
+        mock_run_dag_file.assert_called_once_with(
+            dag.fileloc,
+            dag_id="local_dag",
+            **(
+                RUN_OPTION_DEFAULTS
+                | {
+                    "task_ids": ["total"],
+                    "no_db": True,
+                    "state_file": tmp_path / "state.json",
+                    "keep_task_state": True,
+                }
+            ),
+        )
+
+    @mock.patch("airflow.sdk.definitions.dag.run_dag_file", autospec=True)
+    def test_run_hands_the_dates_of_a_run_without_a_database_to_the_launcher(self, mock_run_dag_file):
+        dag = DAG("local_dag", schedule=None, start_date=DEFAULT_DATE)
+        interval = (datetime(2026, 1, 30, tzinfo=UTC), datetime(2026, 1, 31, tzinfo=UTC))
+
+        dag.run(
+            task_ids=[("double", 1)],
+            no_db=True,
+            logical_date="2026-01-31T00:00:00+00:00",
+            data_interval=interval,
+        )
+
+        mock_run_dag_file.assert_called_once_with(
+            dag.fileloc,
+            dag_id="local_dag",
+            **(
+                RUN_OPTION_DEFAULTS
+                | {
+                    "task_ids": [("double", 1)],
+                    "no_db": True,
+                    "logical_date": "2026-01-31T00:00:00+00:00",
+                    "data_interval": interval,
+                }
+            ),
         )
 
     @pytest.mark.parametrize(
@@ -1613,6 +1671,17 @@ class TestDagRunMethod:
                 {"task_ids": [("double", 1)], "retries": False},
                 {"task_ids": [("double", 1)], "retries": False},
                 id="same-both-ways",
+            ),
+            pytest.param(
+                ["--no-db", "--task", "total", "--state-file", "state.json", "--keep-task-state"],
+                {},
+                {
+                    "task_ids": ["total"],
+                    "no_db": True,
+                    "state_file": "state.json",
+                    "keep_task_state": True,
+                },
+                id="without-a-database",
             ),
         ],
     )

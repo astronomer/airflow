@@ -24,8 +24,10 @@ from unittest import mock
 import pytest
 
 from airflow.sdk.definitions._internal.local_run_settings import (
+    ATTEMPT_ENV,
     PROJECT_SECRETS_BACKEND,
     build_child_environment,
+    build_no_db_environment,
     format_setting_value,
     parse_setting_name,
     read_or_create_fernet_key,
@@ -408,3 +410,137 @@ class TestSecrets:
 
         with pytest.raises(LocalRunConfigError, match="takes backend|must be a table"):
             build_child_environment({}, home=tmp_path, root=tmp_path)
+
+
+class TestNoDbEnvironment:
+    DEPLOYMENT = {
+        "AIRFLOW_HOME": "/deployment",
+        "AIRFLOW_CONFIG": "/deployment/airflow.cfg",
+        "_AIRFLOW__LOCAL_RUN": "1",
+        "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": "postgresql://deployment/airflow",
+        "AIRFLOW__CORE__EXECUTION_API_SERVER_URL": "https://deployment/execution/",
+        "AIRFLOW__SECRETS__BACKEND": "airflow.providers.hashicorp.secrets.vault.VaultBackend",
+        "AIRFLOW__SECRETS__BACKEND_KWARGS": '{"url": "https://vault"}',
+        "AIRFLOW__SECRETS__BACKEND_KWARG__TOKEN": "vault-token",
+        "AIRFLOW__SDK__QUEUE_TO_COORDINATOR": '{"typescript": "ts"}',
+        "AIRFLOW__CORE__EXECUTE_TASKS_NEW_PYTHON_INTERPRETER": "True",
+        "AIRFLOW__API_AUTH__JWT_SECRET": "deployment-secret",
+        "AIRFLOW_CONN_WAREHOUSE": "sqlite://",
+        "AIRFLOW_VAR_REGION": "eu",
+        "AWS_ACCESS_KEY_ID": "AKIA",
+        "PATH": "/bin",
+    }
+
+    def test_waits_a_short_time_for_a_command_the_task_left_holding_its_output(self, tmp_path):
+        (tmp_path / "pyproject.toml").write_text("[tool.airflow.workers]\nsocket_cleanup_timeout = 30\n")
+
+        default = build_no_db_environment({}, home=tmp_path, root=tmp_path / "empty")
+        project = build_no_db_environment({}, home=tmp_path, root=tmp_path)
+
+        # The supervisor's own wait is 60 seconds.
+        assert 0 < int(default["AIRFLOW__WORKERS__SOCKET_CLEANUP_TIMEOUT"]) <= 5
+        assert project["AIRFLOW__WORKERS__SOCKET_CLEANUP_TIMEOUT"] == "30"
+
+    def test_the_project_can_name_the_hostname_callable(self, tmp_path):
+        (tmp_path / "pyproject.toml").write_text('[tool.airflow.core]\nhostname_callable = "my.hostname"\n')
+
+        default = build_no_db_environment({}, home=tmp_path, root=tmp_path / "empty")
+        project = build_no_db_environment({}, home=tmp_path, root=tmp_path)
+
+        assert default["AIRFLOW__CORE__HOSTNAME_CALLABLE"] == "socket.gethostname"
+        assert project["AIRFLOW__CORE__HOSTNAME_CALLABLE"] == "my.hostname"
+
+    def test_each_run_marks_the_environment_its_processes_start_with(self, tmp_path):
+        first = build_no_db_environment({}, home=tmp_path, root=tmp_path)
+        second = build_no_db_environment({}, home=tmp_path, root=tmp_path)
+
+        assert first[ATTEMPT_ENV] != second[ATTEMPT_ENV]
+        assert len(first[ATTEMPT_ENV]) == 32
+
+    def test_no_airflow_setting_of_the_shell_reaches_the_run_but_connections_variables_and_credentials(
+        self, tmp_path
+    ):
+        env = build_no_db_environment(self.DEPLOYMENT, home=tmp_path, root=tmp_path)
+
+        assert {name for name in env if name.startswith("AIRFLOW__")} == {
+            "AIRFLOW__CORE__HOSTNAME_CALLABLE",
+            "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN",
+            "AIRFLOW__CORE__DAGS_FOLDER",
+            "AIRFLOW__CORE__LOAD_EXAMPLES",
+            "AIRFLOW__CORE__FERNET_KEY",
+            "AIRFLOW__LOGGING__BASE_LOG_FOLDER",
+            "AIRFLOW__LOGGING__REMOTE_LOGGING",
+            "AIRFLOW__API_AUTH__JWT_SECRET",
+            "AIRFLOW__WORKERS__SOCKET_CLEANUP_TIMEOUT",
+        }
+        assert env["AIRFLOW__DATABASE__SQL_ALCHEMY_CONN"] == f"sqlite:///{tmp_path / 'airflow.db'}"
+        assert env["AIRFLOW__API_AUTH__JWT_SECRET"] != "deployment-secret"
+        assert env["AIRFLOW_HOME"] == str(tmp_path)
+        assert "_AIRFLOW__LOCAL_RUN" not in env
+        assert {
+            name: env[name]
+            for name in ("AIRFLOW_CONN_WAREHOUSE", "AIRFLOW_VAR_REGION", "AWS_ACCESS_KEY_ID", "PATH")
+        } == {
+            name: self.DEPLOYMENT[name]
+            for name in ("AIRFLOW_CONN_WAREHOUSE", "AIRFLOW_VAR_REGION", "AWS_ACCESS_KEY_ID", "PATH")
+        }
+
+    def test_it_creates_nothing_in_the_home(self, tmp_path):
+        build_no_db_environment(self.DEPLOYMENT, home=tmp_path, root=tmp_path)
+
+        assert list(tmp_path.iterdir()) == []
+
+    def test_the_project_configures_the_run_where_the_shell_does_not(self, tmp_path):
+        write_pyproject(
+            tmp_path,
+            """
+            [tool.airflow.logging]
+            logging_level = "DEBUG"
+
+            [tool.airflow.secrets]
+            backend = "my_project.secrets.Backend"
+            backend_kwargs = {path = "secrets"}
+            """,
+        )
+
+        env = build_no_db_environment(self.DEPLOYMENT, home=tmp_path / "home", root=tmp_path)
+
+        assert env["AIRFLOW__LOGGING__LOGGING_LEVEL"] == "DEBUG"
+        assert env["AIRFLOW__SECRETS__BACKEND"] == PROJECT_SECRETS_BACKEND
+        assert json.loads(env["AIRFLOW__SECRETS__BACKEND_KWARGS"]) == {
+            "backend": "my_project.secrets.Backend",
+            "backend_kwargs": {"path": "secrets"},
+        }
+        assert env["AIRFLOW__SECRETS__BACKEND_KWARG__TOKEN"] == "vault-token"
+        assert "AIRFLOW__SDK__QUEUE_TO_COORDINATOR" not in env
+
+    def test_the_shells_secrets_backend_arguments_stay_out_when_the_project_names_no_backend(self, tmp_path):
+        env = build_no_db_environment(self.DEPLOYMENT, home=tmp_path, root=tmp_path)
+
+        assert not [name for name in env if name.startswith("AIRFLOW__SECRETS__")]
+
+    def test_resource_files_select_the_run_secrets_backend(self, tmp_path):
+        env = build_no_db_environment(
+            self.DEPLOYMENT,
+            home=tmp_path,
+            root=tmp_path,
+            connections_file=tmp_path / "conns.yaml",
+            variables_file=tmp_path / "vars.json",
+        )
+
+        assert env["AIRFLOW__SECRETS__BACKEND"] == PROJECT_SECRETS_BACKEND
+        assert json.loads(env["AIRFLOW__SECRETS__BACKEND_KWARGS"]) == {
+            "connections_file_path": str(tmp_path / "conns.yaml"),
+            "variables_file_path": str(tmp_path / "vars.json"),
+        }
+
+    def test_project_classes_are_allowed_on_top_of_airflows_own_not_the_shells(self, tmp_path):
+        write_pyproject(tmp_path, '[tool.airflow]\nallowed_deserialization_classes = ["my_project.*"]\n')
+
+        env = build_no_db_environment(
+            self.DEPLOYMENT | {"AIRFLOW__CORE__ALLOWED_DESERIALIZATION_CLASSES": "deployment.*"},
+            home=tmp_path / "home",
+            root=tmp_path,
+        )
+
+        assert env["AIRFLOW__CORE__ALLOWED_DESERIALIZATION_CLASSES"] == "airflow.* my_project.*"

@@ -164,6 +164,10 @@ The file run as a script takes the same options on its command line, all but ``-
      - ``include_upstream=True``, ``include_downstream=True``
    * - ``--run-id``, ``--input``, ``--keep-task-state``
      - ``run_id``, ``inputs``, ``keep_task_state=True``
+   * - ``--no-db``, ``--state-file``
+     - ``no_db=True``, ``state_file``
+   * - ``--logical-date``, ``--data-interval``
+     - ``logical_date``, ``data_interval``
    * - ``--debug``, ``--no-history``, ``--no-retries``
      - ``debug=True``, ``keep_history=False``, ``retries=False``
 
@@ -174,8 +178,9 @@ reads the command line only when its Dag's file is the script that runs, so a te
 is not affected. Every ``workflow.run()`` call in the script reads the same command line, and an option the
 script parses for itself is refused as unknown.
 
-``airflow run`` exits with 0 when the run succeeds and 1 when a task fails. When the run cannot start, the code
-says what to fix:
+``airflow run`` exits with 0 when the run succeeds and 1 when a task fails. With ``--no-db`` it exits with 5 when
+the task defers or asks to be rescheduled, which is not a failure, but nothing continues the task. When the run
+cannot start, the code says what to fix:
 
 .. list-table::
    :header-rows: 1
@@ -193,12 +198,16 @@ says what to fix:
      - The project's setup, such as a ``[tool.airflow]`` table it cannot use, a secrets backend that cannot be
        created, a coordinator in ``[tool.airflow.sdk]`` that it cannot build, or a history that belongs to
        another user or that cannot be used, such as a database or lock file it cannot write to.
+   * - 5
+     - With ``--no-db``, the task deferred or asked to be rescheduled, so the attempt ended unfinished.
    * - 130
      - Ctrl-C, ``SIGTERM`` or ``SIGHUP``.
 
 In Python, ``workflow.run()`` raises ``DagExecutionError`` for 1, ``LocalRunDagFileError`` and
 ``LocalRunConfigError`` for 3 and 4, and for 2 a ``ValueError`` or ``TypeError``: ``LocalRunUsageError`` when
-the run refuses what it is asked, such as a task the Dag lacks. The last three are ``LocalRunError``.
+the run refuses what it is asked, such as a task the Dag lacks. The last three are ``LocalRunError``. For 5 it
+returns the result, whose ``state`` is ``deferred`` or ``up_for_reschedule`` and whose ``succeeded`` is false:
+the script decides what that means.
 
 .. _run-dags-locally:run-one-task:
 
@@ -302,6 +311,180 @@ To stop in one task with your IDE's debugger, start the file with that call unde
 
 To test a task's code without Airflow, call its function with the arguments you choose:
 ``total.function([2, 4, 6])`` returns ``12``.
+
+.. _run-dags-locally:no-db:
+
+Run one task without a database
+-------------------------------
+
+To try one task of a Dag file you were sent, you need no project and no history. ``--no-db`` runs the task you
+select for one attempt, from the Dag file alone. Run it in a directory that holds the file, in an environment
+where Airflow and what the Dag imports are installed. ``--no-db`` and the options that go with it, ``--state-file``,
+``--logical-date`` and ``--data-interval``, are experimental: they can change until they have been stable for two
+minor releases.
+
+.. code-block:: bash
+
+    airflow run pipeline.py --no-db --task total --input double='[2, 4]'
+
+.. code-block:: text
+
+    Running task 'total' of Dag 'example' from pipeline.py without a database
+      total | _PythonDecoratedOperator: Done. Returned value was: 6
+      ✓ total
+    Succeeded in 1.6s. No database or history kept.
+    Outputs:
+      total = 6
+
+Nothing is written to the directory but Python's bytecode cache of what the Dag file imports: no ``.airflow/``, no
+database and no run, and no task before ``total`` runs. The task runs in a process of its own, on the code a worker
+runs, and the Execution API it calls is a stand-in that holds the attempt in memory and goes away with it. The
+attempt is not recorded anywhere, so the task's whole log is shown on the terminal: the lines above are the task's
+own, and Airflow's startup lines, which depend on what is installed, come before them.
+
+The Dag file can run as a script too, with the same options, and ``workflow.run()`` takes them as arguments:
+
+.. code-block:: bash
+
+    uv run pipeline.py --no-db --task total --input double='[2, 4]'
+
+.. code-block:: python
+
+    workflow.run(task_ids=["total"], no_db=True, inputs={"double": [2, 4]})
+
+``--no-db`` runs exactly one task: ``--task`` is required, once, with a task ID, or ``TASK_ID[N]`` for one map index
+of a mapped task. ``--group``, ``--upstream``, ``--downstream``, ``--run-id``, ``--debug``, ``--no-history`` and
+``--no-retries`` are refused with exit code 2, because there is no run to select tasks in and nothing to keep.
+``--conf``, ``--connections-file`` and ``--variables-file`` work as in any run.
+
+The task reads what the tasks before it returned from ``--input``, as JSON, one for each task directly upstream
+of it whose output it takes as an argument. The input of a mapped task is the list of what its map indexes
+returned, as in any run, which is why ``double='[2, 4]'`` above stands for two ``double`` tries. No task before
+the selected one runs or is recorded, so none of its trigger rules is evaluated: an input that is an empty list does
+not skip the task, as it does in a run with history. A missing input is refused before the attempt starts, with
+exit code 2, naming the task that produces it and how to supply it:
+
+.. code-block:: text
+
+    Error: 'total' reads the output of 'double', which no input gives: supply it with --input double=JSON
+
+When the task pulls an output with ``xcom_pull`` and no input gave it, the pull returns ``None``, and the run
+says so after the attempt. An input is for a task directly upstream only, so the pull of a task further upstream
+returns ``None`` whatever you pass, and the run says that too.
+
+One attempt
+^^^^^^^^^^^
+
+The attempt ends when the task does, and nothing tries again. A task that fails is not retried, whatever its
+``retries``. A task that defers, or asks to be rescheduled, ends the attempt too: there is no triggerer to wait
+for the trigger and no scheduler to run the task again. The run says what the task waited for, the trigger's
+class or the date it asked to be rescheduled for, ends with ``Ended unfinished (deferred)`` or
+``(up_for_reschedule)``, and exits with 5.
+
+.. code-block:: text
+
+      · defers deferred to airflow.providers.standard.triggers.temporal.DateTimeTrigger: with no database there is no triggerer to wait for it, so the attempt ends here
+    Ended unfinished (deferred) in 0.8s. No database or history kept.
+
+Ctrl-C, ``SIGTERM`` and ``SIGHUP`` stop the task and end the run
+with exit code 130. However the attempt ends, the processes the task started are stopped with it, including
+those that detach from the task's process group, and those that were running below the task at any time during
+the attempt. On macOS, one that a task starts with an environment of its own, in a process group of its own,
+and whose parent ends within a fraction of a second, can outlive it, as can a macOS system program started that
+way, whose environment macOS does not show. A ``BashOperator`` with ``env`` set starts its command that way, so
+on macOS a command left running in the background by a script that ends at once can outlive the run. On Linux
+the run takes in every process whose parent ends, and stops it with the rest.
+
+The attempt is the one run of its Dag: its run ID begins with ``local__``, where a run started by ``airflow run``
+begins with ``manual__``, and a task sees ``max_tries`` of 0 whatever its ``retries`` say. Its logical date is the
+time the attempt starts, and its data interval is the one the Dag's timetable gives a manual run on that date.
+``--logical-date`` and ``--data-interval`` set them, for a Dag whose timetable only the scheduler can resolve, or
+to run the task as of another date:
+
+.. code-block:: bash
+
+    airflow run pipeline.py --no-db --task report --logical-date 2026-01-31T00:00:00+00:00
+    airflow run pipeline.py --no-db --task report \
+        --data-interval 2026-01-30T00:00:00+00:00/2026-01-31T00:00:00+00:00
+
+``--logical-date`` takes a date and time, and ``--data-interval`` two of them with a ``/`` between: a date without
+an offset is in UTC. Given alone, ``--logical-date`` also moves the interval the timetable gives. A timetable that
+gives no interval is refused before the attempt starts, with exit code 2, naming the two options. They are refused
+without ``--no-db``, because a run with history takes its dates from the Dag's timetable. In Python they are
+``logical_date`` and ``data_interval``, a pair of dates.
+
+An operation that needs Airflow's database is refused by name, fails the task and is listed after the attempt, such
+as ``! trigger_other: trigger a Dag run is not supported without a database (POST /dag-runs/{dag_id}/{run_id})``.
+A task in a mapped task group, a task in a loop, a task with asset ``inlets`` or ``outlets``, and a task with
+``run_as_user`` are refused before the attempt starts, naming why. So is a task that reads the output of a task in
+a mapped task group or in a loop, named in the message: no ``--input`` can stand in for it, so none is suggested.
+This holds for a Dag written in Python and for one written in another language, such as TypeScript.
+
+Mapped tasks
+^^^^^^^^^^^^
+
+A mapped task runs one map index at a time: name it as ``TASK_ID[N]``, quoted where your shell needs it. The
+task runs as map index ``N``, which its context holds along with the ``map_index_template`` rendered for it, and
+returns what that one index returns. It expands over the list it holds in the Dag file, or over what the task
+before it returned, which ``--input`` gives as it does for any task. With the starter Dag, ``double`` expands over
+what ``numbers`` returns:
+
+.. code-block:: bash
+
+    airflow run pipeline.py --no-db --task 'double[1]' --input numbers='[1, 2, 3]'
+
+.. code-block:: text
+
+    Running task 'double[1]' of Dag 'example' from pipeline.py without a database
+      ✓ double[1]
+    Succeeded in 0.9s. No database or history kept.
+    Outputs:
+      double[1] = 4
+
+In Python, a mapped task is a ``(task_id, map_index)`` pair: ``task_ids=[("double", 1)]``. A map index that
+the list does not have, a mapped task without an index, and an index for a task that is not mapped are refused
+before the attempt starts, with exit code 2. The first names how many items the task expands over. They are
+counted in the lists of the Dag file and in the inputs, also when the task expands over them mapped, zipped or
+concatenated on the way; an input that is not a list or an object, such as a number or a string, is refused. An
+index the run cannot count is refused too, because the SDK takes an index past the end of a list modulo its length,
+and the task would run on another item and succeed.
+
+Task state
+^^^^^^^^^^
+
+Each attempt starts with no :ref:`task state <run-dags-locally:task-state>`, as a first try does. To carry it from
+one attempt to the next, give ``--state-file`` a path: the attempt saves the task's state there, in a file only you
+can read, replacing what was there. ``--keep-task-state`` then starts the attempt from what the file holds, less
+the keys whose expiry has passed, which a deployment's store would have removed. It is refused without
+``--state-file``, and a file saved for another task, map index or Dag is refused. A file that does not exist yet means no
+task state. A path in a directory the run cannot write to is refused before the task starts.
+
+.. code-block:: bash
+
+    airflow run pipeline.py --no-db --task stateful --state-file state.json
+    airflow run pipeline.py --no-db --task stateful --state-file state.json --keep-task-state
+
+Settings and credentials
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+A shell that is set up for a deployment does not reach it: ``--no-db`` ignores every Airflow setting there, in
+the process that starts the task as well as in the task. That is ``AIRFLOW_HOME``, ``AIRFLOW_CONFIG`` and each
+``AIRFLOW__<SECTION>__<OPTION>`` variable, not only the ones a run with history controls (see
+:ref:`run-dags-locally:settings`): the deployment's metadata database, Execution API and secrets backend are not
+used, and Airflow does not load the database's driver. ``AIRFLOW_CONN_*`` and ``AIRFLOW_VAR_*`` variables, the
+files you pass, a project's own settings and secrets backend if the directory has a ``pyproject.toml`` with them
+(with the ``AIRFLOW__SECRETS__BACKEND_KWARG__*`` variables that backend takes its credentials from), and every other
+variable stay usable. Cloud credentials are among them, so the task, and the tools of an agent
+that runs in it, can use whatever those credentials allow. Connections and variables are looked up in the order
+described in :ref:`run-dags-locally:secrets`, which ends with the files, since there is no project database.
+
+Only a run is treated this way: ``airflow run`` and ``python -m airflow run`` with ``--no-db``, and a Python file
+run as a script whose arguments include both ``--no-db`` and ``--task``, as a Dag file's ``run()`` needs. Any other
+Airflow process, and any other script that has a ``--no-db`` option of its own, keeps the settings of its shell.
+
+A script that is started without those options and passes ``no_db=True`` to ``run()``, or one that a debugger or
+profiler starts, as ``python -m debugpy dag.py --no-db --task ID`` does, keeps the settings out of the task only:
+the script's own process had read them before ``run()`` was called.
 
 .. _run-dags-locally:debug-in-your-ide:
 
@@ -591,6 +774,7 @@ takes as an argument:
 
     uv run airflow run dist/bundle.min.mjs --task report --input extract=7
 
+``--no-db`` runs one task of the bundle's Dag without a database too (see :ref:`run-dags-locally:no-db`).
 ``--debug`` is refused, as it runs each task in the run's own Python process.
 
 Run the TypeScript tasks of a Python Dag
@@ -617,6 +801,10 @@ Limits
   whose driver the project does not have fails the command there; unset it for the command.
 * A local run keeps its history in SQLite and runs each try in a supervised process of its own. To run
   Airflow for more than one person, see :doc:`/installation/index`.
+* A run with ``--no-db`` runs one task for one attempt. A mapped task runs one map index at a time, and a task
+  after a mapped task group or a loop runs when it reads nothing from it. A task in a mapped task group or a loop,
+  one that reads the output of such a task, and one that declares asset ``inlets`` or ``outlets`` do not run, and
+  an operation that needs the database, such as triggering another Dag, fails the task.
 * A Dag that a factory function in another module builds runs from the script that binds it to a name at
   module level. Bind each Dag you run that way to a name in the file you run: a Dag held only in a list is
   not found, and one imported from another Dag file is taken for the script's own.

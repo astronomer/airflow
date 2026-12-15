@@ -29,6 +29,9 @@ EXIT_FAILED = 1
 EXIT_USAGE = 2
 EXIT_DAG_FILE = 3
 EXIT_CONFIG = 4
+# A --no-db attempt that ended because its task deferred or asked to be rescheduled: not a failure, but with
+# no triggerer or scheduler nothing continues it.
+EXIT_UNFINISHED = 5
 EXIT_INTERRUPTED = 130
 
 

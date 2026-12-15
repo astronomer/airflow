@@ -41,11 +41,20 @@ import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from types import FrameType, ModuleType
 from typing import Any, NoReturn
 
-from airflow.sdk.definitions._internal.local_run_settings import build_child_environment
+from airflow.sdk.definitions._internal.local_run_args import (
+    check_run_options,
+    parse_data_interval,
+    parse_logical_date,
+)
+from airflow.sdk.definitions._internal.local_run_settings import (
+    build_child_environment,
+    build_no_db_environment,
+)
 from airflow.sdk.exceptions import (
     DagExecutionError,
     LocalRunConfigError,
@@ -57,10 +66,14 @@ from airflow.sdk.exceptions import (
 PROTOCOL_VERSION = 1
 PROJECT_HOME_NAME = ".airflow"
 CHILD_MODULE = "airflow.local_run"
+NO_DB_CHILD_MODULE = "airflow.local_run.no_db"
 # What the launcher names the directory it makes for a run's request, result and, without history, database.
 LAUNCHER_DIRECTORY_PREFIX = "airflow-run-"
 # Set to "1" in the environment of a local run's process, which its task tries inherit.
 LOCAL_RUN_ENV = "_AIRFLOW__LOCAL_RUN"
+# The states a run without a database can end in without having failed or succeeded: the task asked to continue
+# later, which only a scheduler or a triggerer can do. ``DagRunResult.state`` is then one of these.
+NO_DB_UNFINISHED_STATES = ("deferred", "up_for_reschedule")
 
 # How long a child gets to record a cancelled run after Ctrl-C before it is killed.
 INTERRUPT_GRACE_SECONDS = 30.0
@@ -182,6 +195,10 @@ def run_dag_file(
     debug: bool = False,
     keep_history: bool = True,
     retries: bool = True,
+    no_db: bool = False,
+    state_file: str | os.PathLike[str] | None = None,
+    logical_date: str | datetime | None = None,
+    data_interval: tuple[str | datetime, str | datetime] | str | None = None,
 ) -> DagRunResult:
     """
     Run one Dag defined in ``source`` in its project's environment and wait for it to finish.
@@ -201,12 +218,27 @@ def run_dag_file(
     :param inputs: the return value of each task directly upstream of the selected ones that they read, by
         task ID; a mapped task's is the list of its map indexes' return values. Those tasks do not run.
     :param keep_task_state: keep the task state of the rerun tasks in their earlier run, so that they resume
-        from it. Needs an earlier run to rerun them in.
+        from it. Needs an earlier run to rerun them in; with ``no_db`` it needs ``state_file`` instead.
     :param debug: run task tries inside the run's process rather than each in a process of its own.
     :param keep_history: record the run in the project's history. Otherwise it runs against a database of its
         own, deleted when it ends; selected tasks then always run in a new run, with the tasks they need.
     :param retries: retry failed tasks as their ``retries`` say. Otherwise each task gets one attempt.
-    :raises DagExecutionError: the run finished in a failed state.
+    :param no_db: run the one task in ``task_ids`` for a single attempt, with no Airflow metadata database
+        and no Dag run, from this file alone. A mapped task is named with the map index to run, as
+        ``("double", 1)``. It reads what the tasks upstream of it returned from ``inputs``, and no other task
+        runs. A failure ends the attempt, and raises: nothing retries it. A deferral or a reschedule ends it
+        too, since no triggerer waits and no scheduler runs it again, but it is not a failure: the result
+        returns, with ``state`` and the task's state ``deferred`` or ``up_for_reschedule`` and ``succeeded``
+        false. The Airflow settings in the caller's environment are not used; see
+        :func:`~airflow.sdk.definitions._internal.local_run_settings.build_no_db_environment`.
+    :param state_file: with ``no_db``, where the attempt saves the task's task state. With ``keep_task_state``,
+        the attempt starts from what the file holds; otherwise it starts with none.
+    :param logical_date: with ``no_db``, the logical date of the attempt's run; the time the attempt starts if
+        not given.
+    :param data_interval: with ``no_db``, the start and the end of the data interval of the attempt's run. If
+        not given, the Dag's timetable gives the interval of a manual run, and the attempt is refused, naming
+        these two options, when it cannot.
+    :raises DagExecutionError: the run finished in a failed state, or, without a database, its attempt failed.
     :raises LocalRunUsageError: the run cannot start as asked, e.g. the Dag lacks a selected task.
     :raises LocalRunDagFileError: the file failed to import, does not define the Dag, or defines an invalid one.
     :raises LocalRunConfigError: the project is not set up for the run, e.g. its secrets backend.
@@ -226,28 +258,73 @@ def run_dag_file(
         raise TypeError(
             f"retries takes True, to retry as each task's retries say, or False, for one attempt; not {retries!r}"
         )
-    if run_id is not None and not keep_history:
-        raise ValueError(
-            "run_id names a run in the project's history, which a run without history cannot use"
+    if no_db:
+        if isinstance(task_ids, str):
+            raise TypeError("task_ids takes a list, e.g. task_ids=['total']")
+        check_run_options(
+            {
+                "run_conf": run_conf,
+                "connections_file": connections_file,
+                "variables_file": variables_file,
+                "task_ids": list(task_ids) if task_ids else None,
+                "task_group_ids": task_group_ids,
+                "include_upstream": include_upstream,
+                "include_downstream": include_downstream,
+                "run_id": run_id,
+                "inputs": inputs,
+                "keep_task_state": keep_task_state,
+                "debug": debug,
+                "keep_history": keep_history,
+                "retries": retries,
+                "no_db": True,
+                "state_file": state_file,
+                "logical_date": logical_date,
+                "data_interval": data_interval,
+            }
         )
-    if keep_task_state and not keep_history:
-        raise LocalRunUsageError(
-            "keep_task_state keeps task state from a run in the project's history, which a run without "
-            "history does not use"
+        selection = build_no_db_selection(
+            task_ids[0] if task_ids else "",
+            inputs,
+            keep_task_state=keep_task_state,
+            state_file=state_file,
+            logical_date=logical_date,
+            data_interval=data_interval,
         )
-    selection = build_task_selection(
-        task_ids,
-        task_group_ids,
-        include_upstream=include_upstream,
-        include_downstream=include_downstream,
-        run_id=run_id,
-        run_conf=run_conf,
-        inputs=inputs,
-        keep_task_state=keep_task_state,
-    )
+        keep_history = False
+        child_module = NO_DB_CHILD_MODULE
+        build_environment = build_no_db_environment
+    else:
+        if state_file is not None:
+            raise LocalRunUsageError("state_file keeps the task state of a run with no_db=True")
+        if logical_date is not None or data_interval is not None:
+            raise LocalRunUsageError(
+                "logical_date and data_interval set the dates of the one run of a task run with no_db=True; "
+                "a run in the project's history takes its dates from the Dag's timetable"
+            )
+        if run_id is not None and not keep_history:
+            raise ValueError(
+                "run_id names a run in the project's history, which a run without history cannot use"
+            )
+        if keep_task_state and not keep_history:
+            raise LocalRunUsageError(
+                "keep_task_state keeps task state from a run in the project's history, which a run without "
+                "history does not use"
+            )
+        selection = build_task_selection(
+            task_ids,
+            task_group_ids,
+            include_upstream=include_upstream,
+            include_downstream=include_downstream,
+            run_id=run_id,
+            run_conf=run_conf,
+            inputs=inputs,
+            keep_task_state=keep_task_state,
+        )
+        child_module = CHILD_MODULE
+        build_environment = build_child_environment
     connections_path = resolve_resource_file(connections_file, "connections")
     variables_path = resolve_resource_file(variables_file, "variables")
-    if importlib.util.find_spec(CHILD_MODULE) is None:
+    if importlib.util.find_spec(child_module) is None:
         raise LocalRunConfigError(
             "Running a Dag locally needs apache-airflow-core installed in this environment"
         )
@@ -261,7 +338,7 @@ def run_dag_file(
         else:
             home = Path(tmp, "home")
             home.mkdir()
-        env = build_child_environment(
+        env = build_environment(
             os.environ,
             home=home,
             root=root,
@@ -291,10 +368,56 @@ def run_dag_file(
                 }
             )
         )
-        process = subprocess.Popen([sys.executable, "-m", CHILD_MODULE, str(request_path)], env=env)
+        process = subprocess.Popen([sys.executable, "-m", child_module, str(request_path)], env=env)
         return_code = wait_for_child(process)
         payload = pickle.loads(result_path.read_bytes()) if result_path.exists() else None
     return build_result(payload, return_code, home if keep_history else None, source_path)
+
+
+def build_no_db_selection(
+    task: str | tuple[str, int],
+    inputs: Mapping[str, Any] | None,
+    *,
+    keep_task_state: bool,
+    state_file: str | os.PathLike[str] | None,
+    logical_date: str | datetime | None = None,
+    data_interval: tuple[str | datetime, str | datetime] | str | None = None,
+) -> dict[str, Any]:
+    """Return the request's description of the one task a run without a database runs, and what it starts from."""
+    if inputs is not None and (
+        not isinstance(inputs, Mapping) or not all(isinstance(name, str) for name in inputs)
+    ):
+        raise TypeError("inputs takes a dict of task IDs to their outputs, e.g. inputs={'double': [2, 4]}")
+    task_id, map_index = (task, -1) if isinstance(task, str) else check_task_marker(task)
+    return {
+        "task_id": task_id,
+        "map_index": map_index,
+        "inputs": serialize_inputs(inputs) if inputs else {},
+        "state_file": str(Path(state_file).resolve()) if state_file is not None else None,
+        "keep_task_state": keep_task_state,
+        "logical_date": parse_logical_date(logical_date),
+        "data_interval": parse_data_interval(data_interval),
+    }
+
+
+def check_task_marker(marker: Any) -> tuple[str, int]:
+    """
+    Return the task ID and map index of a ``(task_id, map_index)`` pair.
+
+    :raises TypeError: ``marker`` is not a pair of a task ID and an integer.
+    :raises ValueError: the map index is below -1, which is the one of a task that is not mapped.
+    """
+    if (
+        isinstance(marker, tuple)
+        and len(marker) == 2
+        and isinstance(marker[0], str)
+        and isinstance(marker[1], int)
+        and not isinstance(marker[1], bool)
+    ):
+        if marker[1] < -1:
+            raise ValueError(f"The map index of {marker!r} is -1 for a task that is not mapped, or 0 and up")
+        return marker[0], marker[1]
+    raise TypeError(f"A task ID or a (task_id, map_index) tuple is expected, not {marker!r}")
 
 
 def resolve_resource_file(path: str | os.PathLike[str] | None, resource: str) -> Path | None:
@@ -329,16 +452,8 @@ def build_task_selection(
     for marker in task_ids or ():
         if isinstance(marker, str):
             markers.append(marker)
-        elif (
-            isinstance(marker, tuple)
-            and len(marker) == 2
-            and isinstance(marker[0], str)
-            and isinstance(marker[1], int)
-            and not isinstance(marker[1], bool)
-        ):
-            markers.append([marker[0], marker[1]])
         else:
-            raise TypeError(f"A task ID or a (task_id, map_index) tuple is expected, not {marker!r}")
+            markers.append(list(check_task_marker(marker)))
     group_ids = list(task_group_ids or ())
     if not markers and not group_ids:
         if include_upstream or include_downstream or run_id is not None or inputs:
@@ -493,7 +608,7 @@ def build_result(
         failures=payload.get("failures", {}),
         ran=payload["ran"],
     )
-    if not result.succeeded:
+    if not result.succeeded and result.state not in NO_DB_UNFINISHED_STATES:
         raise DagExecutionError(result)
     return result
 

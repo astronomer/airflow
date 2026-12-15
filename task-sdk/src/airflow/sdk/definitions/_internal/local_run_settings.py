@@ -45,6 +45,10 @@ ENV_PREFIX = "AIRFLOW__"
 # Airflow's per-key settings for the ``[secrets] backend`` arguments, e.g. ``..._KWARG__ROLE_ID``.
 _SECRETS_BACKEND_KWARG_PREFIX = "AIRFLOW__SECRETS__BACKEND_KWARG__"
 PROJECT_SECRETS_BACKEND = "airflow.local_run.secrets_backend.LocalRunSecretsBackend"
+NO_DB_SOCKET_CLEANUP_TIMEOUT = "2"
+# Names one attempt of a run without a database. A process shows the environment it started with, not what
+# it set since, so the run's process starts with it and every process it forks carries it.
+ATTEMPT_ENV = "AIRFLOW_LOCAL_RUN_ATTEMPT"
 # The default of ``[core] allowed_deserialization_classes``, which a project's classes are added to.
 _AIRFLOW_DESERIALIZATION_CLASSES = "airflow.*"
 
@@ -295,6 +299,71 @@ def build_child_environment(
             "AIRFLOW__LOGGING__BASE_LOG_FOLDER": str(home / "logs"),
             "AIRFLOW__LOGGING__REMOTE_LOGGING": "False",
             "AIRFLOW__API_AUTH__JWT_SECRET": secrets.token_urlsafe(64),
+        }
+    )
+    backend_kwargs: dict[str, Any] = dict(project_backend or {})
+    if connections_file:
+        backend_kwargs["connections_file_path"] = str(connections_file)
+    if variables_file:
+        backend_kwargs["variables_file_path"] = str(variables_file)
+    if backend_kwargs:
+        env["AIRFLOW__SECRETS__BACKEND"] = PROJECT_SECRETS_BACKEND
+        env["AIRFLOW__SECRETS__BACKEND_KWARGS"] = json.dumps(backend_kwargs)
+    return env
+
+
+def build_no_db_environment(
+    base: Mapping[str, str],
+    *,
+    home: Path,
+    root: Path,
+    connections_file: Path | None = None,
+    variables_file: Path | None = None,
+) -> dict[str, str]:
+    """
+    Build the environment of a run without a database: the caller's, with every Airflow setting of its own gone.
+
+    Whatever Airflow configuration the caller's environment holds is dropped, not only the settings the project
+    controls: a deployment's database, Execution API and secrets backend are not reached, and no other
+    deployment setting shapes the run either. The options of ``[tool.airflow]`` in the project's ``pyproject.toml``
+    are the run's configuration. ``AIRFLOW_CONN_*``, ``AIRFLOW_VAR_*``, the per-key arguments of the secrets
+    backend the project names and every other variable, such as cloud credentials, are kept.
+
+    ``home`` is a directory the run alone uses and removes. The database setting points into it, but the run
+    reaches no database: its task process refuses the metadata database's access.
+    """
+    project_backend = read_project_secrets_backend(root)
+    classes = read_project_deserialization_classes(root)
+    options = read_project_options(root)
+    inherited = inherit_environment(base, keep_backend_kwargs=project_backend is not None)
+    env = {
+        name: value
+        for name, value in inherited.items()
+        if name.startswith(_SECRETS_BACKEND_KWARG_PREFIX) or not name.startswith(ENV_PREFIX)
+    }
+    # A command the task left running keeps its output open, and the run waits this long for it before the
+    # leftovers are stopped, counted in the supervisor's polls of 5 seconds; a task's output is drained at once
+    # when nothing holds it.
+    env[f"{ENV_PREFIX}WORKERS__SOCKET_CLEANUP_TIMEOUT"] = NO_DB_SOCKET_CLEANUP_TIMEOUT
+    for (section, option), value in options.items():
+        env[f"{ENV_PREFIX}{section.upper()}__{option.upper()}"] = value
+    # The default getfqdn() can block for seconds on macOS resolvers; a local run only needs a label.
+    env.setdefault("AIRFLOW__CORE__HOSTNAME_CALLABLE", "socket.gethostname")
+    if classes:
+        env["AIRFLOW__CORE__ALLOWED_DESERIALIZATION_CLASSES"] = " ".join(
+            [_AIRFLOW_DESERIALIZATION_CLASSES, *classes]
+        )
+    env.update(
+        {
+            "AIRFLOW_HOME": str(home),
+            "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": f"sqlite:///{home / 'airflow.db'}",
+            "AIRFLOW__CORE__DAGS_FOLDER": str(root),
+            "AIRFLOW__CORE__LOAD_EXAMPLES": "False",
+            "AIRFLOW__CORE__FERNET_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
+            "AIRFLOW__LOGGING__BASE_LOG_FOLDER": str(home / "logs"),
+            "AIRFLOW__LOGGING__REMOTE_LOGGING": "False",
+            "AIRFLOW__API_AUTH__JWT_SECRET": secrets.token_urlsafe(64),
+            ATTEMPT_ENV: secrets.token_hex(16),
         }
     )
     backend_kwargs: dict[str, Any] = dict(project_backend or {})

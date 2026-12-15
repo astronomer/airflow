@@ -1462,6 +1462,10 @@ class DAG:
         debug: bool = False,
         keep_history: bool = True,
         retries: bool = True,
+        no_db: bool = False,
+        state_file: str | os.PathLike[str] | None = None,
+        logical_date: str | datetime | None = None,
+        data_interval: tuple[str | datetime, str | datetime] | None = None,
     ) -> DagRunResult:
         """
         Run this Dag once in its project's local Airflow environment and return the detached result.
@@ -1500,14 +1504,34 @@ class DAG:
             tasks do not run, and every one whose output the selected tasks read must be given.
         :param keep_task_state: keep what the rerun tasks stored in ``task_state_store`` in their earlier
             run, so that they resume from it, as Clear's "Keep task state and resume" does. Needs an earlier
-            run to rerun them in, so it is refused with ``run_conf``, ``inputs`` or ``keep_history=False``.
+            run to rerun them in, so it is refused with ``run_conf``, ``inputs`` or ``keep_history=False``. With
+            ``no_db`` it needs ``state_file`` instead, and goes with ``inputs``.
         :param debug: run every task try inside the run's process instead, so that a terminal debugger such
             as ``pdb`` reads the terminal at ``breakpoint()``. Module state then carries over from one try to
             the next. An IDE's debugger needs no change: it follows each try into its own process.
         :param keep_history: record the run in ``.airflow/``. Otherwise it runs against a database of its
             own that is deleted when it ends, and selected tasks run in a new run with the tasks they need.
         :param retries: retry failed tasks as their ``retries`` say. Otherwise each task gets one attempt.
-        :raises DagExecutionError: the run finished in a failed state; ``.result`` holds its outcome.
+        :param no_db: (Experimental) run the one task in ``task_ids`` for a single attempt, with no Airflow
+            metadata database, no Dag run and no ``.airflow/`` directory; name a mapped task with the map index
+            to run, as ``("double", 1)``. Only ``inputs`` stand in for the tasks upstream of it, so it needs
+            those it reads, and no other task runs. A failure ends the attempt and raises: nothing retries it. A
+            deferral or a reschedule ends it too, since no triggerer waits and no scheduler runs it again, but
+            it is not a failure: the result returns, with its ``state`` and the task's state ``deferred`` or
+            ``up_for_reschedule`` and ``succeeded`` false. The Airflow settings in the caller's environment are
+            not used, and nothing reaches a deployment's database, Execution API or secrets backend;
+            connections and variables come from ``AIRFLOW_CONN_*`` and ``AIRFLOW_VAR_*``, the files and the
+            project's secrets backend.
+        :param state_file: (Experimental) with ``no_db``, where the attempt saves the task's
+            ``task_state_store`` after it ends. With ``keep_task_state`` the attempt starts from what the file
+            holds; otherwise with none.
+        :param logical_date: (Experimental) with ``no_db``, the logical date of the attempt's run; the time the
+            attempt starts if not given.
+        :param data_interval: (Experimental) with ``no_db``, the start and the end of the data interval of the
+            attempt's run. If not given, the Dag's timetable gives the interval of a manual run; a timetable
+            that cannot is refused, naming the options that give one.
+        :raises DagExecutionError: the run finished in a failed state, or the attempt without a database
+            failed; ``.result`` holds its outcome.
         :raises LocalRunUsageError: the run cannot start as asked, e.g. the Dag lacks a selected task.
         :raises LocalRunDagFileError: the file failed to import, or the Dag is invalid, e.g. a param's default.
         :raises LocalRunConfigError: the project is not set up for the run, e.g. its secrets backend.
@@ -1537,6 +1561,10 @@ class DAG:
             "debug": debug,
             "keep_history": keep_history,
             "retries": retries,
+            "no_db": no_db,
+            "state_file": state_file,
+            "logical_date": logical_date,
+            "data_interval": data_interval,
         }
         given = {name: value for name, value in keyword_options.items() if value != RUN_OPTION_DEFAULTS[name]}
         options = merge_run_options(given, read_script_options(source))

@@ -641,6 +641,41 @@ ARG_RUN_NO_RETRIES = Arg(
     action="store_false",
     help="Give each task one attempt, whatever its retries say",
 )
+ARG_RUN_NO_DB = Arg(
+    ("--no-db",),
+    action="store_true",
+    help=(
+        "(Experimental) Run the one task chosen with --task for a single attempt, with no Airflow metadata "
+        "database and no Dag run: it reads what the tasks upstream of it returned from --input, and ends on "
+        "failure, deferral or reschedule. TASK_ID[1] runs one map index of a mapped task. Exits with 5 when "
+        "the task deferred or asked to be rescheduled"
+    ),
+)
+ARG_RUN_STATE_FILE = Arg(
+    ("--state-file",),
+    metavar="PATH",
+    help=(
+        "(Experimental) With --no-db, save the task's task state to this file after the attempt; with "
+        "--keep-task-state, start from what it holds"
+    ),
+)
+ARG_RUN_LOGICAL_DATE = Arg(
+    ("--logical-date",),
+    metavar="DATETIME",
+    help=(
+        "(Experimental) With --no-db, the logical date of the attempt's run, such as "
+        "2026-01-31T00:00:00+00:00; the default is the time the attempt starts"
+    ),
+)
+ARG_RUN_DATA_INTERVAL = Arg(
+    ("--data-interval",),
+    metavar="START/END",
+    help=(
+        "(Experimental) With --no-db, the data interval of the attempt's run, such as "
+        "2026-01-30T00:00:00+00:00/2026-01-31T00:00:00+00:00; the default is the one the Dag's timetable "
+        "gives a manual run, which a timetable only the scheduler can resolve cannot give"
+    ),
+)
 ARG_REPLACE_MICRO = Arg(
     ("--no-replace-microseconds",),
     help="whether microseconds should be zeroed",
@@ -2587,7 +2622,8 @@ core_commands: list[CLICommand] = [
             "--no-history, nowhere. No scheduler, API server or database setup is needed. With --task or "
             "--group, only those tasks run again, in an earlier run whose upstream outputs they read, or "
             "with the tasks they need in a new run; with --input, alone in a new run, with the upstream "
-            "outputs given."
+            "outputs given. With --no-db, one task runs for a single attempt with no database, Dag run or "
+            ".airflow/ directory."
         ),
         func=lazy_load_command("airflow.cli.commands.run_command.run"),
         args=(
@@ -2606,6 +2642,10 @@ core_commands: list[CLICommand] = [
             ARG_RUN_DEBUG,
             ARG_RUN_NO_HISTORY,
             ARG_RUN_NO_RETRIES,
+            ARG_RUN_NO_DB,
+            ARG_RUN_STATE_FILE,
+            ARG_RUN_LOGICAL_DATE,
+            ARG_RUN_DATA_INTERVAL,
         ),
     ),
     GroupCommand(

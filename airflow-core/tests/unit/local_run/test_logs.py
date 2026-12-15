@@ -446,6 +446,28 @@ def test_terminal_masks_secrets(console, capsys, secret, log, shown):
     assert capsys.readouterr().err == f"{shown}\n"
 
 
+@pytest.mark.parametrize(
+    ("logger", "level", "shown"),
+    [
+        pytest.param("task.stdout", "info", "  load | task.stdout: logged ***", id="printed"),
+        pytest.param("etl", "warning", "  load | etl: warning: logged ***", id="logged"),
+    ],
+)
+@pytest.mark.enable_redact
+def test_terminal_masks_secrets_of_a_task_that_keeps_no_log(
+    console, capsys, monkeypatch, secret, logger, level, shown
+):
+    monkeypatch.setattr(structlog.get_config()["logger_factory"], "io", sys.stderr)
+    configure_terminal_logging()
+
+    send_lines(
+        process_log_messages_from_subprocess((structlog.get_logger("supervisor"),)),
+        json.dumps({**TASK_CONTEXT, "event": f"logged {secret}", "level": level, "logger": logger}).encode(),
+    )
+
+    assert capsys.readouterr().err == f"{shown}\n"
+
+
 def test_task_log_gets_what_a_deployed_task_log_has(console, tmp_path):
     configure_local_run_logging()
     path = tmp_path / "attempt=1.log"

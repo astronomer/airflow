@@ -33,6 +33,9 @@ import sys
 import warnings
 from typing import TYPE_CHECKING
 
+# Imported for its effect, before anything reads the configuration: a run without a database starts from none
+# of the shell's.
+from airflow import _no_db_environment
 from airflow.utils.deprecation_tools import DeprecatedImportWarning
 
 if os.environ.get("_AIRFLOW_PATCH_GEVENT"):

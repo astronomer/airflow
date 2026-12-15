@@ -103,6 +103,10 @@ class TestRunCommand:
             debug=debug,
             keep_history=keep_history,
             retries=retries,
+            no_db=False,
+            state_file=None,
+            logical_date=None,
+            data_interval=None,
         )
         assert capsys.readouterr().out.splitlines() == ["Outputs:", "  total = 12"]
 
@@ -145,7 +149,60 @@ class TestRunCommand:
             "debug": False,
             "keep_history": True,
             "retries": True,
+            "no_db": False,
+            "state_file": None,
+            "logical_date": None,
+            "data_interval": None,
         }
+
+    @mock.patch.object(run_command, "run_dag_file", autospec=True)
+    def test_passes_the_options_of_a_run_without_a_database_to_launcher(
+        self, mock_run_dag_file, capsys, tmp_path
+    ):
+        mock_run_dag_file.return_value = make_result(ran={("total", -1)})
+        args = self.parser.parse_args(
+            [
+                "run",
+                "pipeline.py",
+                "--no-db",
+                "--task",
+                "total",
+                "--input",
+                "double=[2, 4]",
+                "--state-file",
+                str(tmp_path / "state.json"),
+                "--keep-task-state",
+                "--logical-date",
+                "2026-01-31T00:00:00+00:00",
+                "--data-interval",
+                "2026-01-30T00:00:00+00:00/2026-01-31T00:00:00+00:00",
+            ]
+        )
+
+        args.func(args)
+
+        assert mock_run_dag_file.call_args.kwargs == {
+            "dag_id": None,
+            "run_conf": None,
+            "connections_file": None,
+            "variables_file": None,
+            "task_ids": ["total"],
+            "task_group_ids": None,
+            "include_upstream": False,
+            "include_downstream": False,
+            "run_id": None,
+            "inputs": {"double": [2, 4]},
+            "keep_task_state": True,
+            "triggered_by": "cli",
+            "debug": False,
+            "keep_history": True,
+            "retries": True,
+            "no_db": True,
+            "state_file": str(tmp_path / "state.json"),
+            "logical_date": "2026-01-31T00:00:00+00:00",
+            "data_interval": ("2026-01-30T00:00:00+00:00", "2026-01-31T00:00:00+00:00"),
+        }
+        assert capsys.readouterr().out.splitlines() == ["Outputs:", "  total = 12"]
 
     def test_takes_the_options_a_dag_file_run_as_a_script_takes(self):
         def options(parser) -> set[tuple]:
@@ -265,6 +322,32 @@ class TestRunCommand:
                 "--input runs the selected tasks in a new run, which has no task state to keep",
                 id="keep-task-state-with-input",
             ),
+            pytest.param(
+                ["--no-db"],
+                "--no-db runs one task for one attempt: give --task once, with a task ID, or TASK_ID[N] for one "
+                "map index of a mapped task",
+                id="no-db-without-a-task",
+            ),
+            pytest.param(
+                ["--no-db", "--task", "total", "--no-history"],
+                "so it does not take --no-history",
+                id="no-db-with-no-history",
+            ),
+            pytest.param(
+                ["--task", "total", "--state-file", "state.json"],
+                "--state-file keeps the task state of a run with --no-db",
+                id="state-file-without-no-db",
+            ),
+            pytest.param(
+                ["--task", "total", "--logical-date", "2026-01-31"],
+                "--logical-date and --data-interval set the dates of the one run of a task run with --no-db",
+                id="logical-date-without-no-db",
+            ),
+            pytest.param(
+                ["--no-db", "--task", "total", "--data-interval", "2026-01-31"],
+                "--data-interval takes START/END",
+                id="data-interval-not-an-interval",
+            ),
             pytest.param(["--conf", "{not json"], "--conf is not valid JSON", id="conf-not-json"),
             pytest.param(["--conf", "[1]"], "--conf must be a JSON object", id="conf-not-object"),
         ],
@@ -366,6 +449,20 @@ class TestRunCommand:
         assert ctx.value.code == expected_code
         # The run itself already reported failure or cancellation.
         assert capsys.readouterr() == (expected_out, expected_err)
+
+    @pytest.mark.parametrize("state", ["deferred", "up_for_reschedule"])
+    @mock.patch.object(run_command, "run_dag_file", autospec=True)
+    def test_a_task_that_deferred_or_asked_to_be_rescheduled_exits_with_5_after_its_outputs(
+        self, mock_run_dag_file, capsys, state
+    ):
+        mock_run_dag_file.return_value = make_result(state, outputs={}, ran={("total", -1)})
+        args = self.parser.parse_args(["run", "pipeline.py", "--no-db", "--task", "total"])
+
+        with pytest.raises(SystemExit) as ctx:
+            args.func(args)
+
+        assert ctx.value.code == 5
+        assert capsys.readouterr() == ("", "")
 
     def test_print_outputs_prints_return_values_only_and_is_bounded(self, capsys):
         outputs: dict[tuple[str, int, str], object] = {

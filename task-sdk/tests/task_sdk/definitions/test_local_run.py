@@ -43,6 +43,7 @@ from airflow.sdk.definitions.local_run import (
     INTERRUPT_GRACE_SECONDS,
     PROTOCOL_VERSION,
     DagRunResult,
+    build_no_db_selection,
     build_result,
     find_dag_source,
     find_project_root,
@@ -333,6 +334,16 @@ class TestBuildResult:
         assert result.output("numbers") == [1, 2]
         assert result.project_home == tmp_path
         assert result.ran == {("numbers", -1)}
+
+    @pytest.mark.parametrize("state", ["deferred", "up_for_reschedule"])
+    def test_an_attempt_that_ended_unfinished_returns_its_result_without_succeeding(self, tmp_path, state):
+        payload = make_payload(state=state, task_states={("numbers", -1): state})
+
+        result = build_result(payload, 1, None, tmp_path / "dag.py")
+
+        assert result.state == state
+        assert result.task_states == {("numbers", -1): state}
+        assert not result.succeeded
 
     def test_failed_run_raises_with_result(self, tmp_path):
         payload = make_payload(
@@ -837,3 +848,94 @@ class TestRunDagFile:
     def test_requires_airflow_core(self, _, source):
         with pytest.raises(LocalRunConfigError, match="needs apache-airflow-core"):
             run_dag_file(source)
+
+
+class TestRunDagFileWithoutDatabase:
+    @pytest.fixture
+    def source(self, tmp_path):
+        path = tmp_path / "pipeline.py"
+        path.write_text("")
+        return path
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            pytest.param({}, "give --task once", id="no-task"),
+            pytest.param({"task_ids": ["a", "b"]}, "give --task once", id="two-tasks"),
+            pytest.param({"task_ids": ["a"], "run_id": "manual__1"}, "does not take --run-id", id="run-id"),
+            pytest.param(
+                {"task_ids": ["a"], "keep_task_state": True},
+                "--keep-task-state needs --state-file",
+                id="keep-state-without-file",
+            ),
+        ],
+    )
+    @mock.patch.object(subprocess, "Popen", autospec=True)
+    def test_a_call_one_attempt_cannot_honor_is_refused_before_anything_starts(
+        self, popen, source, kwargs, match
+    ):
+        with pytest.raises(LocalRunUsageError, match=match):
+            run_dag_file(source, no_db=True, **kwargs)
+
+        popen.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "dates",
+        [
+            pytest.param({"logical_date": "2026-01-31"}, id="logical-date"),
+            pytest.param({"data_interval": ("2026-01-30", "2026-01-31")}, id="data-interval"),
+        ],
+    )
+    @mock.patch.object(subprocess, "Popen", autospec=True)
+    def test_the_dates_of_the_run_are_refused_when_the_run_keeps_a_database(self, popen, source, dates):
+        with pytest.raises(LocalRunUsageError, match="logical_date and data_interval set the dates"):
+            run_dag_file(source, task_ids=["a"], **dates)
+
+        popen.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("task", "expected"),
+        [
+            pytest.param("total", ("total", -1), id="unmapped"),
+            pytest.param(("double", 1), ("double", 1), id="map-index"),
+        ],
+    )
+    def test_the_request_names_the_task_and_its_map_index(self, task, expected):
+        selection = build_no_db_selection(task, None, keep_task_state=False, state_file=None)
+
+        assert (selection["task_id"], selection["map_index"]) == expected
+
+    def test_the_request_carries_the_dates_as_the_child_reads_them(self):
+        selection = build_no_db_selection(
+            "total",
+            None,
+            keep_task_state=False,
+            state_file=None,
+            logical_date="2026-01-31T00:00:00+02:00",
+            data_interval=("2026-01-30", "2026-01-31"),
+        )
+
+        assert selection["logical_date"] == "2026-01-31T00:00:00+02:00"
+        assert selection["data_interval"] == ("2026-01-30T00:00:00+00:00", "2026-01-31T00:00:00+00:00")
+
+    def test_a_task_marker_that_is_neither_an_id_nor_an_id_and_an_index_is_refused(self):
+        with pytest.raises(TypeError, match=r"A task ID or a \(task_id, map_index\) tuple is expected"):
+            build_no_db_selection(("double", "1"), None, keep_task_state=False, state_file=None)  # type: ignore[arg-type]
+
+    def test_a_map_index_below_minus_one_is_refused(self):
+        with pytest.raises(
+            ValueError, match=r"The map index of \('total', -5\) is -1 for a task that is not mapped"
+        ):
+            build_no_db_selection(("total", -5), None, keep_task_state=False, state_file=None)
+
+    def test_a_state_file_is_refused_when_the_run_keeps_a_database(self, source):
+        with pytest.raises(LocalRunUsageError, match="state_file keeps the task state of a run with no_db"):
+            run_dag_file(source, task_ids=["a"], state_file="state.json")
+
+    def test_task_ids_take_a_list_not_one_task_id(self, source):
+        with pytest.raises(TypeError, match=r"task_ids takes a list, e\.g\. task_ids=\['total'\]"):
+            run_dag_file(source, no_db=True, task_ids="a")  # type: ignore[arg-type]
+
+    def test_inputs_must_be_named_by_task_id(self, source):
+        with pytest.raises(TypeError, match="inputs takes a dict of task IDs"):
+            run_dag_file(source, no_db=True, task_ids=["a"], inputs={1: "x"})  # type: ignore[dict-item]

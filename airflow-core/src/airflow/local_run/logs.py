@@ -185,7 +185,12 @@ def configure_terminal_logging() -> None:
 
     What the task prints stays a log line, so that the terminal masks it.
     """
-    structlog.get_config()["processors"][-1:] = [_TaskLogFilter(), _strip_group_marker, render_for_terminal]
+    structlog.get_config()["processors"][-1:] = [
+        _TaskLogFilter(),
+        _strip_group_marker,
+        mask_logs,
+        render_for_terminal,
+    ]
 
 
 class _TaskLogFilter:

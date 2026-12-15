@@ -23,6 +23,7 @@ from airflow.local_run.exit_codes import (
     EXIT_DAG_FILE,
     EXIT_FAILED,
     EXIT_INTERRUPTED,
+    EXIT_UNFINISHED,
     EXIT_USAGE,
     exit_with_error,
 )
@@ -30,7 +31,7 @@ from airflow.sdk.definitions._internal.local_run_args import (  # noqa: SDK001
     check_run_options,
     options_from_args,
 )
-from airflow.sdk.definitions.local_run import DagRunResult, run_dag_file
+from airflow.sdk.definitions.local_run import NO_DB_UNFINISHED_STATES, DagRunResult, run_dag_file
 from airflow.sdk.exceptions import (
     DagExecutionError,
     LocalRunConfigError,
@@ -73,6 +74,8 @@ def run(args) -> None:
     except LocalRunError as e:
         exit_with_error(str(e), EXIT_FAILED)
     print_outputs(result, only_ran=selected)
+    if result.state in NO_DB_UNFINISHED_STATES:
+        raise SystemExit(EXIT_UNFINISHED)
 
 
 def print_outputs(result: DagRunResult, *, only_ran: bool = False) -> None:
