@@ -619,43 +619,21 @@ publishes an import error for the file instead.
 Parse result size limit
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-A parse result is the JSON for one file's Dags, measured after any gzip encoding is decoded. The API
-server accepts results up to ``[execution_api] max_dag_parse_result_size_mib``, 16 MiB by default.
-Bundle inventories and other processor requests stay limited to 16 MiB. The processor reads the
-limit from the API server when it starts and on each bundle refresh check
-(``[dag_processor] bundle_refresh_check_interval``). It reports a larger result as an import error
-that gives the result's size and the limit, without sending it.
+The API server accepts parse results up to ``[execution_api] max_dag_parse_result_size_mib``
+(16 MiB by default), measured as decoded JSON. Inventories and other processor requests stay at
+16 MiB. Processors read the limit from the bundle catalog at startup and on each bundle refresh
+check, and report a larger result as an import error without sending it.
 
-Set the limit on the API servers, not on the processors. Each API server worker can hold a result of
-this size in memory several times over while it validates and stores it, so raise the limit only as
-far as your largest Dag files need, and size API server memory for the number of large results that
-can arrive at once.
+Raise the limit only as far as your largest Dag files need. Each API server worker can hold several
+copies of a result while it stores it, and storing a large result can take longer than
+``[workers] execution_api_timeout`` even when its compressed upload is small. Raise that timeout for
+Dag processors too; otherwise they resend the result, which the API server answers from the first
+request's receipt.
 
-Raising the limit only helps processors that read it. Processors of the same Airflow version as the
-API server read the advertised limit and check each result against it before sending. They encode the
-whole result first, so they also need memory for the largest result they may send.
-
-A large result can take longer to store than ``[workers] execution_api_timeout`` (5 seconds by
-default) allows, even when its gzip-compressed upload is small. The API server decodes, validates and
-stores the full JSON, and that work grows with the decoded size, not the bytes sent. When the
-processor's request times out, the processor sends the result again. The API server answers the resend
-from the receipt of the first request if that request committed, so the Dag is stored only once, but
-the resend costs the server another read of the body. If you raise the limit, raise
-``[workers] execution_api_timeout`` for Dag processors as well, so that the first request can finish.
-
-To raise the limit across several API server replicas, set the new value on every replica and
-restart them. Processors use the new limit from their next catalog read. Until then they keep
-checking results against the old limit.
-
-While replicas disagree, a processor can read a higher limit from one replica's catalog and send a
-result to a replica with a lower limit. That replica refuses the result, and the import error names
-the result's size and the limit of the replica that refused it. The file shows that error until it is
-parsed again and its result reaches a replica with the higher limit. To lower the limit, change it on
-every replica the same way. Results between the two limits fail as import errors from then on.
-
-If a proxy in front of the API servers limits request sizes, it applies to the compressed bytes
-sent, not to the decoded result. A result it refuses gets an import error that says only that the API
-server or a proxy refused it as too large.
+Set the same value on every API server replica and restart them; processors pick it up on their next
+catalog read. While replicas disagree, a replica with a lower limit refuses larger results and the
+import error names its limit. A proxy's request size limit applies to the compressed bytes and
+produces a generic "too large" import error.
 
 Isolated deployment example
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
