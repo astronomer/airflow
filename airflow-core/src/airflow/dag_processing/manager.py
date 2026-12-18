@@ -148,26 +148,25 @@ def _is_rejected_content(status_code: int, reason: str | None) -> bool:
     return status_code in (413, 422) or (status_code in (403, 409) and reason in _REJECTED_CONTENT_REASONS)
 
 
-def _describe_oversized_result(error: httpx2.HTTPStatusError, size: int, advertised_limit: int) -> str:
-    """
-    Say why the API refused a result as too large, naming the limit of the replica that refused it.
-
-    Replicas can enforce different limits while a change rolls out, so the limit the processor read from
-    another replica's catalog may not be the one that applied. A proxy, or a server that does not say
-    which limit it enforces, gets a generic reason.
-    """
-    try:
-        payload = error.response.json()
-    except ValueError:
-        payload = None
-    detail = payload.get("detail") if isinstance(payload, dict) else None
-    limit = detail.get("limit") if isinstance(detail, dict) else None
-    if not isinstance(limit, int) or isinstance(limit, bool):
-        return f"the API server, or a proxy in front of it, refused its {size} bytes as too large (HTTP 413)"
-    reason = (
+def _describe_size_limit(size: int, limit: int) -> str:
+    return (
         f"its {size} bytes exceed the API server's {limit}-byte publication limit, "
         "set by [execution_api] max_dag_parse_result_size_mib"
     )
+
+
+def _describe_oversized_result(
+    detail: dict[str, Any], decoded_size: int, advertised_limit: int, *, content_length: str | None = None
+) -> str:
+    """Report the rejecting replica's limit, which can differ from the catalog during rollout."""
+    limit = detail.get("limit")
+    if detail.get("reason") != "too_large" or not isinstance(limit, int) or isinstance(limit, bool):
+        sent = f"{content_length} bytes sent, " if content_length is not None else ""
+        return (
+            "the API server or a proxy refused the request as too large "
+            f"(HTTP 413, {sent}{decoded_size} bytes decoded)"
+        )
+    reason = _describe_size_limit(decoded_size, limit)
     if limit < advertised_limit:
         reason += (
             f", although another replica advertised {advertised_limit} bytes; "
@@ -2152,10 +2151,7 @@ class DagFileProcessorManager(LoggingMixin):
         if self.api_client is None:
             return
         # Runtime API-client imports stay local so managers using the in-process API do not load it.
-        from airflow.dag_processing.api_client import (
-            get_error_reason,
-            is_transient_api_error,
-        )
+        from airflow.dag_processing.api_client import get_error_detail, is_transient_api_error
 
         if deadline is None:
             deadline = time.monotonic() + API_SEND_BUDGET_SECONDS
@@ -2170,14 +2166,16 @@ class DagFileProcessorManager(LoggingMixin):
             if time.monotonic() < pending.next_attempt_time:
                 continue
             pending.attempts += 1
+            upload = pending.upload
             try:
-                self.api_client.publish_parse_result(pending.upload)
+                self.api_client.publish_parse_result(upload)
             except DagProcessorRegistrationRetired:
                 # Every later send would be refused too; the results stay pending until the manager stops.
                 raise
             except Exception as error:
                 status_error = error if isinstance(error, httpx2.HTTPStatusError) else None
-                reason = get_error_reason(status_error) if status_error is not None else None
+                error_detail = get_error_detail(status_error) if status_error is not None else {}
+                reason = error_detail.get("reason")
                 if reason == "source_changed":
                     # Another processor's inventory moved the revision; refreshing fetches it.
                     self.log.info(
@@ -2202,26 +2200,29 @@ class DagFileProcessorManager(LoggingMixin):
                     self.log.warning("The API server rejected the parsing result for %s", file)
                     status_code = status_error.response.status_code
                     if status_code == 413:
+                        # A compressed upload may have been retried as plain JSON.
                         rejection = _describe_oversized_result(
-                            status_error, pending.upload.decoded_size, self.api_client.max_parse_result_bytes
+                            error_detail,
+                            upload.decoded_size,
+                            self.api_client.max_parse_result_bytes,
+                            content_length=status_error.request.headers.get("Content-Length"),
                         )
                     else:
                         detail = f"HTTP {status_code}: {reason}" if reason else f"HTTP {status_code}"
-                        if reason == "invalid_dag":
-                            message = status_error.response.json()["detail"].get("message")
-                            if isinstance(message, str):
-                                detail += f": {message}"
+                        message = error_detail.get("message")
+                        if reason == "invalid_dag" and isinstance(message, str):
+                            detail += f": {message}"
                         rejection = f"the API server rejected it ({detail})"
-                    self.work_source.attempt_finished(pending.upload.attempt_id)
-                    self._dispatch_sequence += 1
+                    self.work_source.attempt_finished(upload.attempt_id)
+                    # Reuse the dispatch sequence so a report cannot supersede a committed result.
                     try:
                         self._pending_publications[file] = self._build_rejection_report(
                             file,
                             attempt_id=uuid7(),
-                            dispatch_sequence=self._dispatch_sequence,
-                            bundle_version=pending.upload.bundle_version,
-                            bundle_revision=pending.upload.bundle_revision,
-                            parse_duration=pending.upload.parse_duration,
+                            dispatch_sequence=upload.dispatch_sequence,
+                            bundle_version=upload.bundle_version,
+                            bundle_revision=upload.bundle_revision,
+                            parse_duration=upload.parse_duration,
                             stat=pending.stat,
                             refresh_generation=pending.refresh_generation,
                             reason=rejection,
@@ -2233,11 +2234,24 @@ class DagFileProcessorManager(LoggingMixin):
                         continue
                     files.append(file)
                     continue
-                self.log.exception("Failed to publish parsing result for %s", file)
-                self._record_failed_publication(file, pending.stat)
+                if (
+                    pending.is_rejection_report
+                    and status_error is not None
+                    and status_error.response.status_code == 409
+                    and reason == "publication_superseded"
+                    and error_detail.get("dispatch_sequence") == upload.dispatch_sequence
+                ):
+                    self._file_stats[file] = pending.stat
+                else:
+                    self.log.exception("Failed to publish parsing result for %s", file)
+                    self._record_failed_publication(file, pending.stat)
             else:
-                self._file_stats[file] = pending.stat
-            self.work_source.attempt_finished(pending.upload.attempt_id)
+                self._file_stats[file] = (
+                    attrs.evolve(pending.stat, num_dags=0, import_errors=1)
+                    if pending.is_rejection_report
+                    else pending.stat
+                )
+            self.work_source.attempt_finished(upload.attempt_id)
             del self._pending_publications[file]
 
     def _build_pending_publication(
@@ -2248,29 +2262,23 @@ class DagFileProcessorManager(LoggingMixin):
         source = proc.parse_source
         try:
             body = self._build_parse_result(file, proc, run_duration)
+            upload = encode_parse_result(
+                body,
+                compress=self.api_client.accepts_gzip_requests,
+                max_bytes=self.api_client.max_parse_result_bytes,
+            )
+        except PublicationTooLargeError as error:
+            reason = _describe_size_limit(error.size, error.limit)
         except ValidationError as error:
-            # The API validates with the same model, so sending the result could only be refused.
             details = "; ".join(
                 f"{'.'.join(map(str, item['loc']))}: {item['msg']}" if item["loc"] else item["msg"]
                 for item in error.errors(include_url=False, include_input=False)
             )
             reason = f"it is not a valid Dag publication ({details})"
         else:
-            try:
-                upload = encode_parse_result(
-                    body,
-                    compress=self.api_client.accepts_gzip_requests,
-                    max_bytes=self.api_client.max_parse_result_bytes,
-                )
-            except PublicationTooLargeError as error:
-                reason = (
-                    f"its {error.size} bytes exceed the API server's {error.limit}-byte publication limit, "
-                    "set by [execution_api] max_dag_parse_result_size_mib"
-                )
-            else:
-                return PendingDagPublication(
-                    upload=upload, stat=stat, refresh_generation=source.refresh_generation
-                )
+            return PendingDagPublication(
+                upload=upload, stat=stat, refresh_generation=source.refresh_generation
+            )
         self.work_source.attempt_finished(proc.id)
         self._dispatch_sequence += 1
         return self._build_rejection_report(
@@ -2319,7 +2327,7 @@ class DagFileProcessorManager(LoggingMixin):
         )
         return PendingDagPublication(
             upload=encode_parse_result(body, compress=False),
-            stat=attrs.evolve(stat, num_dags=0, import_errors=len(import_errors)),
+            stat=stat,
             refresh_generation=refresh_generation,
             is_rejection_report=True,
         )

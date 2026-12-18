@@ -22,13 +22,22 @@ from unittest import mock
 import httpx2
 from uuid6 import uuid7
 
-from airflow.api_fastapi.execution_api.datamodels.dag_parsing import MAX_PUBLICATION_BYTES, ProcessorWorkItem
+from airflow.api_fastapi.execution_api.datamodels.dag_parsing import (
+    MAX_PUBLICATION_BYTES,
+    DagParseResultBody,
+    ProcessorWorkItem,
+)
 from airflow.dag_processing.api_requested_work import ExecutionAPIWorkSource
 from airflow.dag_processing.manager import DagFileProcessorManager
 
 if TYPE_CHECKING:
     from airflow.callbacks.callback_requests import CallbackRequest
     from airflow.dag_processing.api_client import DagProcessorAPIClient
+    from airflow.dag_processing.parse_result_upload import ParseResultUpload
+
+
+def decode_parse_result(upload: ParseResultUpload) -> DagParseResultBody:
+    return DagParseResultBody.model_validate_json(upload.get_json())
 
 
 def create_manager(*, api_client: DagProcessorAPIClient | None, **kwargs: Any) -> DagFileProcessorManager:

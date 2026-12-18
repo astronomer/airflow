@@ -2486,17 +2486,13 @@ execution_api:
     max_dag_parse_result_size_mib:
       version_added: 3.5.0
       description: |
-        Largest parse result, in MiB (1 MiB is 1,048,576 bytes), that the API server accepts from a Dag
-        processor running with ``[dag_processor] use_execution_api``. The limit applies to the JSON after
-        any gzip encoding is decoded. Processors read it from the API server and report a larger result
-        as an import error instead of sending it. Bundle inventories and other requests keep their 16 MiB
-        limit.
+        Maximum decoded JSON size in MiB for a Dag parse result when ``[dag_processor] use_execution_api``
+        is enabled. Processors report oversized results as import errors without uploading them.
+        Other requests, including bundle inventories, keep their 16 MiB limit.
 
-        Each API server worker can hold a parse result of this size in memory several times over while
-        it validates and stores it, so raise it only as far as your largest Dag files need and size
-        worker memory accordingly. Set the same value on every API server replica. Storing a large
-        result can take longer than ``[workers] execution_api_timeout``, even when its compressed upload
-        is small, so raise that timeout for Dag processors as well.
+        Set the same value on all API server replicas. Before raising it, check API server memory,
+        ``[workers] execution_api_timeout`` and database storage limits.
+      see_also: ":ref:`dag-processor-parse-result-size-limit`"
       type: integer
       example: "32"
       default: "16"

@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import gzip
 import json
 import weakref
@@ -200,6 +199,37 @@ def test_publishes_worker_source_without_filesystem_access(mock_code, client, se
     )
     assert session.scalar(select(DagProcessorPublicationReceipt)).attempt_id == UUID(body["attempt_id"])
     mock_code.assert_not_called()
+
+
+@mock.patch("airflow.api_fastapi.execution_api.routes.dag_parsing.get_dialect_name", autospec=True)
+@mock.patch("airflow.api_fastapi.execution_api.routes.dag_parsing._MYSQL_MEDIUMTEXT_MAX_BYTES", 5)
+@pytest.mark.parametrize(
+    ("dialect", "source", "status_code"),
+    [("mysql", "ééx", 200), ("mysql", "ééé", 422), ("mysql", None, 200), ("postgresql", "ééé", 200)],
+)
+def test_mysql_source_size_is_checked_in_bytes_per_source(
+    get_dialect, client, session, job, body, dialect, source, status_code
+):
+    get_dialect.return_value = dialect
+    body["source_codes"][0]["source_code"] = "first"
+    second = deepcopy(body["serialized_dags"][0])
+    second["dag"]["dag_id"] = "second"
+    body["serialized_dags"].append(second)
+    body["source_codes"].append({"source_code": source, "language": "python"})
+    body["dag_source_indexes"]["second"] = 1
+
+    response = client.post(f"/execution/jobs/{job.id}/parse-results", json=body)
+
+    assert response.status_code == status_code, response.json()
+    if status_code == 422:
+        assert response.json()["detail"] == {
+            "reason": "invalid_dag",
+            "message": "Dag source code is 6 bytes, exceeding the MySQL MEDIUMTEXT limit of 5 bytes.",
+        }
+        assert session.scalar(select(DagCode)) is None
+        assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+    else:
+        assert set(session.scalars(select(DagCode.source_code))) == {"first", source or "Source unavailable"}
 
 
 def test_replay_returns_receipt_without_rewriting_metadata(client, session, job, body, time_machine):
@@ -653,30 +683,15 @@ def test_configured_limit_applies_to_the_decoded_parse_result(
         assert session.scalar(select(SerializedDagModel)).dag_id == "published"
         return
     assert response.status_code == 413, response.json()
-    expected = {
-        (False, False): {
-            "reason": "too_large",
-            "message": f"Request body of {MIB + 1} bytes exceeds the {MIB}-byte limit",
-            "limit": MIB,
-            "size": MIB + 1,
-        },
-        (False, True): {
-            "reason": "too_large",
-            "message": f"Request body exceeds the {MIB}-byte limit",
-            "limit": MIB,
-        },
-        (True, False): {
-            "reason": "too_large",
-            "message": f"Decoded request body exceeds the {MIB}-byte limit",
-            "limit": MIB,
-        },
-        (True, True): {
-            "reason": "too_large",
-            "message": f"Decoded request body exceeds the {MIB}-byte limit",
-            "limit": MIB,
-        },
-    }
-    assert response.json()["detail"] == expected[gzipped, undeclared]
+    expected = {"reason": "too_large", "limit": MIB}
+    if gzipped:
+        expected["message"] = f"Decoded request body exceeds the {MIB}-byte limit"
+    elif undeclared:
+        expected["message"] = f"Request body exceeds the {MIB}-byte limit"
+    else:
+        expected["message"] = f"Request body of {MIB + 1} bytes exceeds the {MIB}-byte limit"
+        expected["size"] = MIB + 1
+    assert response.json()["detail"] == expected
     assert session.scalar(select(DagProcessorPublicationReceipt)) is None
 
 
@@ -707,14 +722,31 @@ def test_parse_result_limit_must_be_positive():
         get_max_parse_result_bytes()
 
 
-def post_gzip(client, job, body, *, content=None, undeclared=False, level=1):
-    content = content if content is not None else gzip.compress(json.dumps(body).encode(), level, mtime=0)
+def post_gzip(client, job, body, *, content=None, undeclared=False):
+    if content is None:
+        content = gzip.compress(json.dumps(body).encode(), 1, mtime=0)
     return client.post(
         f"/execution/jobs/{job.id}/parse-results",
         # TestClient joins an iterator into one message; it only drops Content-Length.
         content=iter([content]) if undeclared else content,
         headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
     )
+
+
+@pytest.mark.backend("mysql")
+@conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "32"})
+def test_mysql_rejects_a_source_one_byte_over_mediumtext_with_a_raised_limit(client, session, job, body):
+    body["source_codes"][0]["source_code"] = "x" * (16 * MIB)
+
+    response = post_gzip(client, job, body)
+
+    assert response.status_code == 422, response.json()
+    assert response.json()["detail"] == {
+        "reason": "invalid_dag",
+        "message": "Dag source code is 16777216 bytes, exceeding the MySQL MEDIUMTEXT limit of 16777215 bytes.",
+    }
+    assert session.scalar(select(DagProcessorPublicationReceipt)) is None
+    assert session.scalar(select(DagCode)) is None
 
 
 @pytest.mark.parametrize("undeclared", [False, True], ids=["declared", "undeclared"])
@@ -797,33 +829,9 @@ def test_client_disconnect_during_the_body_is_a_bad_request():
         return body
 
     app.include_router(router)
-    messages = iter(
-        [{"type": "http.request", "body": b'{"key":', "more_body": True}, {"type": "http.disconnect"}]
-    )
-    sent = []
-
-    async def receive():
-        return next(messages)
-
-    async def send(message):
-        sent.append(message)
-
-    scope = {
-        "type": "http",
-        "method": "POST",
-        "path": "/echo",
-        "root_path": "",
-        "query_string": b"",
-        "headers": [(b"content-type", b"application/json")],
-        "http_version": "1.1",
-        "scheme": "http",
-        "server": ("testserver", 80),
-        "client": ("testclient", 1),
-    }
-
-    asyncio.run(app(scope, receive, send))
-
-    assert sent[0]["status"] == 400
+    status_code, response, _ = asyncio.run(send_asgi_request(app, "/echo", [b'{"key":'], disconnect=True))
+    assert status_code == 400, response
+    assert response["detail"] == "The client disconnected while sending the body"
 
 
 @pytest.mark.parametrize("failure", ["authentication", "token_scope"])
@@ -885,12 +893,10 @@ def test_only_the_body_is_live_when_validation_starts(gzipped):
 
     app.include_router(router)
     content = json.dumps({"payload": "x" * 10_000}).encode()
-    headers = [(b"content-type", b"application/json")]
     if gzipped:
         content = gzip.compress(content, mtime=0)
-        headers.append((b"content-encoding", b"gzip"))
-    status_code, response = asyncio.run(
-        send_asgi_request(app, "/echo", [content[:10], content[10:]], headers=headers)
+    status_code, response, _ = asyncio.run(
+        send_asgi_request(app, "/echo", [content[:10], content[10:]], gzipped)
     )
 
     assert status_code == 200, response
@@ -899,10 +905,14 @@ def test_only_the_body_is_live_when_validation_starts(gzipped):
     assert _ValidationProbe.live_buffers == [0]
 
 
-async def send_asgi_request(app, path, chunks, *, headers=(), unread=None):
-    """Send ``chunks`` as separate ASGI body messages, unlike TestClient, which joins them into one."""
+async def send_asgi_request(app, path, chunks, gzipped=False, *, disconnect=False):
+    """Send separate ASGI body messages and report how many the app left unread."""
+    headers = [(b"content-type", b"application/json")]
+    if gzipped:
+        headers.append((b"content-encoding", b"gzip"))
     messages = [{"type": "http.request", "body": chunk, "more_body": True} for chunk in chunks]
-    messages[-1]["more_body"] = False
+    if not disconnect:
+        messages[-1]["more_body"] = False
     sent = []
 
     async def receive():
@@ -920,34 +930,29 @@ async def send_asgi_request(app, path, chunks, *, headers=(), unread=None):
         "raw_path": path.encode(),
         "root_path": "",
         "query_string": b"",
-        "headers": [*headers],
+        "headers": headers,
         "http_version": "1.1",
         "scheme": "http",
         "server": ("testserver", 80),
         "client": ("testclient", 1),
     }
     await app(scope, receive, send)
-    if unread is not None:
-        unread.append(len(messages))
-    return sent[0]["status"], json.loads(b"".join(message.get("body", b"") for message in sent[1:]))
+    response = json.loads(b"".join(message.get("body", b"") for message in sent[1:]))
+    return sent[0]["status"], response, len(messages)
 
 
-def publish_in_messages(client, job, content, *, gzipped, chunk_size, unread=None):
-    headers = [(b"content-type", b"application/json")]
-    if gzipped:
-        headers.append((b"content-encoding", b"gzip"))
+def publish_in_messages(client, job, content, *, gzipped, chunk_size):
     chunks = [content[start : start + chunk_size] for start in range(0, len(content), chunk_size)]
     assert len(chunks) > 2
     path = f"/execution/jobs/{job.id}/parse-results"
-    request = functools.partial(send_asgi_request, client.app, path, chunks, headers=headers, unread=unread)
-    return client.portal.call(request)
+    return client.portal.call(send_asgi_request, client.app, path, chunks, gzipped)
 
 
 def test_gzip_body_split_across_messages_is_published(client, session, job, body):
     packed = gzip.compress(json.dumps(body).encode(), mtime=0)
 
     # Seven-byte messages split the gzip header and every deflate block across messages.
-    status_code, response = publish_in_messages(client, job, packed, gzipped=True, chunk_size=7)
+    status_code, response, _ = publish_in_messages(client, job, packed, gzipped=True, chunk_size=7)
 
     assert status_code == 200, response
     assert session.scalar(select(SerializedDagModel)).dag_id == "published"
@@ -961,8 +966,8 @@ def test_body_at_the_decoded_limit_is_published_from_many_messages(client, sessi
     if gzipped:
         content = gzip.compress(content, mtime=0)
 
-    status_code, response = publish_in_messages(
-        client, job, content, gzipped=gzipped, chunk_size=64 * 1024 if not gzipped else 100
+    status_code, response, _ = publish_in_messages(
+        client, job, content, gzipped=gzipped, chunk_size=100 if gzipped else 64 * 1024
     )
 
     assert status_code == 200, response
@@ -975,17 +980,15 @@ def test_body_crossing_the_limit_on_a_later_message_is_refused(client, session, 
     content = pad_to(body, 2 * MIB)
     if gzipped:
         content = gzip.compress(content, mtime=0)
-    unread: list[int] = []
 
-    status_code, response = publish_in_messages(
-        client, job, content, gzipped=gzipped, chunk_size=64 * 1024 if not gzipped else 100, unread=unread
+    status_code, response, unread = publish_in_messages(
+        client, job, content, gzipped=gzipped, chunk_size=100 if gzipped else 64 * 1024
     )
 
     assert status_code == 413, response
     assert response["detail"]["reason"] == "too_large"
     assert response["detail"]["limit"] == MIB
-    # The limit was crossed partway through, and the messages after it were never read.
-    assert unread[0] > 0
+    assert unread > 0
     assert session.scalar(select(DagProcessorPublicationReceipt)) is None
     assert session.scalar(select(SerializedDagModel)) is None
 

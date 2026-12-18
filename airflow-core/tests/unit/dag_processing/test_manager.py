@@ -143,6 +143,7 @@ from unit.dag_processing.fake_lang_sdk import (
 )
 from unit.dag_processing.requested_work_helpers import (
     create_manager,
+    decode_parse_result,
     get_api_work_source,
     make_status_error,
     make_work,
@@ -6659,7 +6660,7 @@ class TestDagFileProcessorManager:
             manager.handle_parsing_result(file, proc, session=session)
             client.publish_parse_result.assert_not_called()
             manager._publish_pending_results()
-            body = client.publish_parse_result.call_args.args[0].decode()
+            body = decode_parse_result(client.publish_parse_result.call_args.args[0])
             assert body.attempt_id == proc.id
             assert body.dispatch_sequence == proc.dispatch_sequence == 1
             assert body.bundle_version == "v1"
@@ -6696,7 +6697,7 @@ class TestDagFileProcessorManager:
             read_end.close()
             proc.close()
 
-        report = client.publish_parse_result.call_args.args[0].decode()
+        report = decode_parse_result(client.publish_parse_result.call_args.args[0])
         assert report.serialized_dags == []
         assert (report.bundle_version, report.bundle_revision) == ("v1", revision)
         assert report.import_errors == {
@@ -6899,7 +6900,11 @@ class TestDagFileProcessorManager:
             assert not manager.max_runs_reached()
             manager._run_parsing_loop()
         calls = client.publish_parse_result.call_args_list
-        assert [call.args[0].relative_fileloc for call in calls] == ["a.py", "b.py", "a.py"]
+        assert [decode_parse_result(call.args[0]).relative_fileloc for call in calls] == [
+            "a.py",
+            "b.py",
+            "a.py",
+        ]
         assert calls[0].args[0] is calls[2].args[0]
         assert {0, 1}.issubset(heartbeat_observations)
         assert not manager._pending_publications
@@ -9150,7 +9155,10 @@ def test_publication_sends_every_ready_result_within_the_loop_budget():
     client.publish_parse_result.assert_not_called()
 
     manager._publish_pending_results()
-    sent = [call.args[0].relative_fileloc for call in client.publish_parse_result.call_args_list]
+    sent = [
+        decode_parse_result(call.args[0]).relative_fileloc
+        for call in client.publish_parse_result.call_args_list
+    ]
     assert sent == ["a.py", "b.py"]
     assert not manager._pending_publications
     assert all(manager._file_stats[file].num_dags == 1 for file in files)
@@ -9185,9 +9193,10 @@ def test_result_the_api_refuses_is_replaced_by_an_import_error(error, message):
 
     manager._publish_pending_results()
 
-    report = client.publish_parse_result.call_args_list[1].args[0].decode()
+    report = decode_parse_result(client.publish_parse_result.call_args_list[1].args[0])
     assert report.attempt_id != original.upload.attempt_id
-    assert report.dispatch_sequence == 8
+    assert report.dispatch_sequence == original.upload.dispatch_sequence
+    assert manager._dispatch_sequence == 7
     assert report.serialized_dags == []
     assert report.source_codes == []
     assert report.dag_source_indexes == {}
@@ -9203,7 +9212,9 @@ def test_result_the_api_refuses_is_replaced_by_an_import_error(error, message):
 
 def make_too_large_error(**response_kwargs) -> httpx2.HTTPStatusError:
     response = httpx2.Response(
-        413, request=httpx2.Request("POST", "http://api/execution/"), **response_kwargs
+        413,
+        request=httpx2.Request("POST", "http://api/execution/", stream=httpx2.ByteStream(b"")),
+        **response_kwargs,
     )
     return httpx2.HTTPStatusError("Too large", request=response.request, response=response)
 
@@ -9212,7 +9223,7 @@ ENFORCED_LIMIT_REASON = (
     "its {size} bytes exceed the API server's 16777216-byte publication limit, "
     "set by [execution_api] max_dag_parse_result_size_mib"
 )
-PROXY_REASON = "the API server, or a proxy in front of it, refused its {size} bytes as too large (HTTP 413)"
+PROXY_REASON = "the API server or a proxy refused the request as too large (HTTP 413, {size} bytes decoded)"
 
 
 @conf_vars({("workers", "execution_api_retries"): "1"})
@@ -9242,6 +9253,20 @@ PROXY_REASON = "the API server, or a proxy in front of it, refused its {size} by
         ),
         pytest.param(
             32 * 1024 * 1024,
+            make_too_large_error(
+                headers={"content-type": "text/html"}, stream=httpx2.ByteStream(b"<html>413</html>")
+            ),
+            PROXY_REASON,
+            id="unread-proxy-response",
+        ),
+        pytest.param(
+            32 * 1024 * 1024,
+            make_too_large_error(json={"detail": {"reason": "proxy_limit", "limit": 1024}}),
+            PROXY_REASON,
+            id="proxy-with-its-own-limit",
+        ),
+        pytest.param(
+            32 * 1024 * 1024,
             make_too_large_error(json={"detail": "Request body exceeds 16 MiB"}),
             PROXY_REASON,
             id="unstructured-detail",
@@ -9251,15 +9276,17 @@ PROXY_REASON = "the API server, or a proxy in front of it, refused its {size} by
 def test_result_refused_as_too_large_reports_the_limit_that_applied(advertised, error, expected):
     client = mock.create_autospec(DagProcessorAPIClient, instance=True)
     client.max_parse_result_bytes = advertised
-    client.publish_parse_result.side_effect = [error, None]
+    client.publish_parse_result.side_effect = [error, None, None]
     manager = create_manager(max_runs=1, api_client=client)
-    file = _get_file_infos(["a.py"])[0]
+    file, other = _get_file_infos(["a.py", "b.py"])
     original = _make_pending_publication(file)
     manager._pending_publications[file] = original
+    manager._pending_publications[other] = _make_pending_publication(other)
 
     manager._publish_pending_results()
 
-    report = client.publish_parse_result.call_args_list[1].args[0].decode()
+    assert manager._file_stats[other].num_dags == 1
+    report = decode_parse_result(client.publish_parse_result.call_args_list[2].args[0])
     reason = expected.format(size=original.upload.decoded_size)
     assert report.import_errors == {"a.py": f"The parsing result was not published: {reason}."}
     assert manager._file_stats[file].import_errors == 1
@@ -9305,7 +9332,10 @@ def test_rejected_result_with_unrepresentable_diagnostic_does_not_stop_other_fil
     assert manager._file_stats[long_file].last_finish_time == DEFAULT_DATE
     assert manager._file_stats[long_file].last_attempt_time is not None
     assert manager._file_stats[short_file].num_dags == 1
-    assert [call.args[0].relative_fileloc for call in client.publish_parse_result.call_args_list] == [
+    assert [
+        decode_parse_result(call.args[0]).relative_fileloc
+        for call in client.publish_parse_result.call_args_list
+    ] == [
         str(long_file.rel_path),
         "b.py",
     ]
@@ -9399,7 +9429,7 @@ def test_rejection_report_discards_oversized_parse_metadata(oversized_field):
 
     upload = client.publish_parse_result.call_args_list[1].args[0]
     assert len(upload.get_json()) < limit
-    report = upload.decode()
+    report = decode_parse_result(upload)
     assert report.bundle_version == original.upload.bundle_version
     assert report.bundle_revision == original.upload.bundle_revision
     assert report.version_data is None
@@ -9421,7 +9451,7 @@ def test_rejection_report_bounds_server_validation_message():
     manager._publish_pending_results()
 
     upload = client.publish_parse_result.call_args_list[1].args[0]
-    assert "Unknown role: é" in upload.decode().import_errors["a.py"]
+    assert "Unknown role: é" in decode_parse_result(upload).import_errors["a.py"]
     assert len(upload.get_json()) < 32 * 1024
 
 
@@ -9460,6 +9490,36 @@ def test_refusal_unrelated_to_content_is_not_reported_as_an_import_error(reason)
     assert not manager._pending_publications
 
 
+@pytest.mark.parametrize(
+    ("receipt", "expected_dags"),
+    [({"dispatch_sequence": 1}, 1), ({"dispatch_sequence": 2}, 3), ({}, 3)],
+    ids=["original-committed", "newer-dispatch", "older-server"],
+)
+def test_rejection_report_superseded_only_recovers_its_own_dispatch(receipt, expected_dags):
+    client = mock.create_autospec(DagProcessorAPIClient, instance=True)
+    response = httpx2.Response(
+        409,
+        request=httpx2.Request("POST", "http://api/parse-results"),
+        json={"detail": {"reason": "publication_superseded", **receipt}},
+    )
+    client.publish_parse_result.side_effect = [
+        make_status_error(413),
+        httpx2.HTTPStatusError("Superseded", request=response.request, response=response),
+    ]
+    manager = create_manager(max_runs=1, api_client=client)
+    file = _get_file_infos(["a.py"])[0]
+    manager._file_stats[file] = DagFileStat(num_dags=3)
+    manager._dispatch_sequence = 1
+    manager._pending_publications[file] = _make_pending_publication(file, dispatch_sequence=1)
+
+    manager._publish_pending_results()
+
+    assert client.publish_parse_result.call_args.args[0].dispatch_sequence == 1
+    assert not manager._pending_publications
+    assert manager._file_stats[file].num_dags == expected_dags
+    assert manager._file_stats[file].import_errors == 0
+
+
 def test_refused_import_error_report_is_not_replaced_again():
     client = mock.create_autospec(DagProcessorAPIClient, instance=True)
     client.publish_parse_result.side_effect = make_status_error(413)
@@ -9474,6 +9534,13 @@ def test_refused_import_error_report_is_not_replaced_again():
     assert manager._file_stats[file].num_dags == 0
 
 
+def _make_large_parse_result(doc_size: int) -> DagFileParsingResult:
+    dag = SdkDAG("large", schedule=None, doc_md="x" * doc_size)
+    dag.fileloc = "/worker/a.py"
+    dag.relative_fileloc = "a.py"
+    return DagFileParsingResult(fileloc="a.py", serialized_dags=[LazyDeserializedDAG.from_dag(dag)])
+
+
 @pytest.mark.parametrize(
     ("limit_mib", "doc_mib", "rejected"),
     [(1, 1, True), (2, 2, True), (2, 1, False)],
@@ -9481,28 +9548,17 @@ def test_refused_import_error_report_is_not_replaced_again():
 )
 def test_result_is_checked_against_the_advertised_publication_limit(limit_mib, doc_mib, rejected):
     client = mock.create_autospec(DagProcessorAPIClient, instance=True)
-    client.max_parse_result_bytes = limit_mib * 1024 * 1024
+    limit = limit_mib * 1024**2
+    client.max_parse_result_bytes = limit
     manager = create_manager(max_runs=1, api_client=client)
     file = _get_file_infos(["a.py"])[0]
     work = _claim_priority_parse(manager, file)
-    dag = SdkDAG("large", schedule=None, doc_md="x" * doc_mib * 1024 * 1024)
-    dag.fileloc = "/worker/a.py"
-    dag.relative_fileloc = "a.py"
-    proc = mock.create_autospec(DagFileProcessorProcess, instance=True)
-    proc.id = get_api_work_source(manager)._priority_claims[work.id, work.claim_id].attempt_id
-    proc.start_time = time.monotonic()
-    proc.had_callbacks = False
-    proc.api_request_error = None
-    proc.dispatch_sequence = 1
-    proc.parse_source = DagParseSource()
-    proc.parsing_result = DagFileParsingResult(
-        fileloc="a.py", serialized_dags=[LazyDeserializedDAG.from_dag(dag)]
-    )
+    proc = _make_claimed_processor(manager, work, parsing_result=_make_large_parse_result(doc_mib * 1024**2))
 
     manager.handle_parsing_result(file, proc)
 
     pending = manager._pending_publications[file]
-    report = pending.upload.decode()
+    report = decode_parse_result(pending.upload)
     client.publish_parse_result.assert_not_called()
     if not rejected:
         assert not pending.is_rejection_report
@@ -9512,11 +9568,10 @@ def test_result_is_checked_against_the_advertised_publication_limit(limit_mib, d
     assert report.serialized_dags == []
     (message,) = report.import_errors.values()
     size = int(re.search(r"its (\d+) bytes", message).group(1))
-    assert limit_mib * 1024 * 1024 < size < (limit_mib * 1024 + 4) * 1024
+    assert limit < size < limit + 4 * 1024
     assert message == (
         f"The parsing result was not published: its {size} bytes exceed the API server's "
-        f"{limit_mib * 1024 * 1024}-byte publication limit, "
-        "set by [execution_api] max_dag_parse_result_size_mib."
+        f"{limit}-byte publication limit, set by [execution_api] max_dag_parse_result_size_mib."
     )
     assert report.result_unavailable
     assert get_api_work_source(manager)._pending_work_acks == [("priority", work)]
@@ -9527,16 +9582,14 @@ def test_result_is_checked_against_the_advertised_publication_limit(limit_mib, d
 @mock.patch(
     "airflow.dag_processing.manager.encode_parse_result", autospec=True, side_effect=encode_parse_result
 )
-@mock.patch("airflow.dag_processing.manager.time.monotonic", autospec=True, return_value=100)
+@mock.patch("airflow.dag_processing.manager.time", autospec=True)
 def test_result_is_encoded_once_and_resent_unchanged(clock, encode, accepts_gzip):
+    clock.monotonic.return_value = 100
     client = mock.create_autospec(DagProcessorAPIClient, instance=True)
     client.accepts_gzip_requests = accepts_gzip
     client.publish_parse_result.side_effect = [make_status_error(503), None]
     manager = create_manager(max_runs=1, api_client=client)
     file = _get_file_infos(["a.py"])[0]
-    dag = SdkDAG("large", schedule=None, doc_md="x" * GZIP_THRESHOLD_BYTES)
-    dag.fileloc = "/worker/a.py"
-    dag.relative_fileloc = "a.py"
     proc = mock.create_autospec(DagFileProcessorProcess, instance=True)
     proc.id = uuid7()
     proc.start_time = 99
@@ -9544,20 +9597,18 @@ def test_result_is_encoded_once_and_resent_unchanged(clock, encode, accepts_gzip
     proc.api_request_error = None
     proc.dispatch_sequence = 1
     proc.parse_source = DagParseSource()
-    proc.parsing_result = DagFileParsingResult(
-        fileloc="a.py", serialized_dags=[LazyDeserializedDAG.from_dag(dag)]
-    )
+    proc.parsing_result = _make_large_parse_result(GZIP_THRESHOLD_BYTES)
 
     manager.handle_parsing_result(file, proc)
     upload = manager._pending_publications[file].upload
     manager._publish_pending_results()
-    clock.return_value = 200
+    clock.monotonic.return_value = 200
     manager._publish_pending_results()
 
     encode.assert_called_once_with(mock.ANY, compress=accepts_gzip, max_bytes=client.max_parse_result_bytes)
     assert upload.gzipped is accepts_gzip
     assert client.publish_parse_result.call_args_list == [mock.call(upload)] * 2
-    assert upload.decode().serialized_dags[0]["dag"]["doc_md"] == "x" * GZIP_THRESHOLD_BYTES
+    assert decode_parse_result(upload).serialized_dags[0]["dag"]["doc_md"] == "x" * GZIP_THRESHOLD_BYTES
     assert not manager._pending_publications
     assert manager._file_stats[file].num_dags == 1
 

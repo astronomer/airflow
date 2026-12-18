@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -119,56 +120,42 @@ class DagProcessorJobAlreadyRunning(RuntimeError):
     """The session's previous Job has not completed or stopped heartbeating yet."""
 
 
-_QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
+_QVALUE = re.compile(r"0(\.[0-9]{0,3})?|1(\.0{0,3})?")
 """An RFC 9110 qvalue."""
 
 
-def get_error_reason(error: httpx2.HTTPStatusError) -> str | None:
+def get_error_detail(error: httpx2.HTTPStatusError) -> dict[str, Any]:
+    """Return structured API details, allowing for unread responses from a proxy."""
     try:
         payload = error.response.json()
     except (ValueError, httpx2.ResponseNotRead):
-        return None
+        return {}
     detail = payload.get("detail") if isinstance(payload, dict) else None
-    return detail.get("reason") if isinstance(detail, dict) else None
+    return detail if isinstance(detail, dict) else {}
 
 
 def is_gzip_accepted(accept_encoding: str) -> bool:
-    """
-    Whether an ``Accept-Encoding`` response header (RFC 7694) lists gzip for request bodies.
-
-    A weight of zero, however written, refuses gzip; so does a malformed one, since plain JSON always works.
-    """
+    """Check for gzip in the RFC 7694 response header, rejecting zero or malformed weights."""
     for item in accept_encoding.split(","):
-        coding, *params = (part.strip().lower() for part in item.split(";"))
+        coding, *params = (part.strip(" \t").lower() for part in item.split(";"))
         if coding != "gzip":
             continue
-        weights = [param.removeprefix("q=") for param in params if param.startswith("q=")]
-        if not weights:
+        if not params:
             return True
-        return _QVALUE.fullmatch(weights[0]) is not None and float(weights[0]) > 0
+        if len(params) != 1 or not params[0].startswith("q="):
+            return False
+        weight = params[0].removeprefix("q=")
+        return _QVALUE.fullmatch(weight) is not None and float(weight) > 0
     return False
 
 
 def get_max_parse_result_bytes(response: httpx2.Response) -> int:
-    """
-    Read the parse-result limit a Dag parsing response advertises.
-
-    A missing or invalid header falls back to the default limit, ``MAX_PUBLICATION_BYTES``.
-    """
-    advertised = response.headers.get(MAX_PARSE_RESULT_BYTES_HEADER, "").strip()
-    if advertised.isdigit() and int(advertised) > 0:
-        return int(advertised)
-    return MAX_PUBLICATION_BYTES
-
-
-def _is_unsupported_encoding(error: httpx2.HTTPStatusError) -> bool:
-    """
-    Whether a server may have refused a compressed body because it cannot decode it.
-
-    A server without gzip support reads the body as JSON and answers 400, as gzip bytes are not UTF-8.
-    A server with it answers 400 only for a body it could not read, which a plain resend can repair.
-    """
-    return error.response.status_code in (400, 415)
+    """Return the catalog limit or the default if the header is missing or invalid."""
+    advertised = response.headers.get(MAX_PARSE_RESULT_BYTES_HEADER, "").strip(" \t").lstrip("0")
+    if len(advertised) > len(str(sys.maxsize)) or not advertised.isascii() or not advertised.isdecimal():
+        return MAX_PUBLICATION_BYTES
+    limit = int(advertised)
+    return limit if limit <= sys.maxsize else MAX_PUBLICATION_BYTES
 
 
 def get_status_code(error: httpx2.HTTPError) -> int | None:
@@ -264,23 +251,12 @@ class DagProcessorAPIClient(Client):
 
     @property
     def accepts_gzip_requests(self) -> bool:
-        """
-        Whether the API server last said it decodes gzip request bodies.
-
-        Servers that decode them list gzip in an ``Accept-Encoding`` header on the bundle catalog, which
-        the processor reads before it publishes any result. Other responses, including those from other
-        Execution API routes or a proxy, never change it. A server without support never sends it, so
-        results stay plain JSON.
-        """
+        """A 400 or 415 on a gzip upload disables compression until the catalog advertises gzip again."""
         return self._accepts_gzip_requests
 
     @property
     def max_parse_result_bytes(self) -> int:
-        """
-        The decoded parse-result size the API server last said it accepts, from the bundle catalog.
-
-        The processor reads the catalog before it publishes any result and again on each bundle refresh.
-        """
+        """Decoded size limit from the latest bundle catalog, or the default."""
         return self._max_parse_result_bytes
 
     @contextmanager
@@ -406,7 +382,7 @@ class DagProcessorAPIClient(Client):
         try:
             return self._register_job(retry=retry)
         except httpx2.HTTPStatusError as error:
-            if error.response.status_code == 409 and get_error_reason(error) == "job_running":
+            if error.response.status_code == 409 and get_error_detail(error).get("reason") == "job_running":
                 raise DagProcessorJobAlreadyRunning(
                     "The previous Dag processor Job is still alive"
                 ) from error
@@ -434,7 +410,10 @@ class DagProcessorAPIClient(Client):
                 )
                 break
             except httpx2.HTTPStatusError as error:
-                if error.response.status_code == 409 and get_error_reason(error) == "registration_retired":
+                if (
+                    error.response.status_code == 409
+                    and get_error_detail(error).get("reason") == "registration_retired"
+                ):
                     self._restart_required = True
                     raise DagProcessorRegistrationRetired(
                         "The Dag processor registration has ended; restart required"
@@ -529,7 +508,7 @@ class DagProcessorAPIClient(Client):
                 log.warning("Retrying a failed Execution API request", error_type=type(error).__name__)
             return super().request(*args, retry=False, **kwargs)
         except httpx2.HTTPStatusError as error:
-            if error.response.status_code == 403 and get_error_reason(error) == "job_closed":
+            if error.response.status_code == 403 and get_error_detail(error).get("reason") == "job_closed":
                 self._restart_required = True
                 raise DagProcessorRegistrationRetired(
                     "The Dag processor Job has completed or been replaced; restart required"
@@ -543,18 +522,13 @@ class DagProcessorAPIClient(Client):
         return JobHeartbeatResponse.model_validate_json(response.content).state
 
     def publish_parse_result(self, upload: ParseResultUpload) -> DagParseResultResponse:
-        """
-        Publish once; the manager retains the upload and schedules acknowledgment recovery.
-
-        A compressed upload is sent as plain JSON to a server that does not accept gzip. If a server
-        refuses the compressed body as undecodable, for example an older server behind the same load
-        balancer, it is resent as plain JSON at once and later results are not compressed.
-        """
+        """Publish the result, retrying as plain JSON if a replica refuses gzip."""
         if upload.gzipped and self._accepts_gzip_requests:
             try:
                 return self._send_parse_result(upload.content, gzipped=True)
             except httpx2.HTTPStatusError as error:
-                if not _is_unsupported_encoding(error):
+                # Older replicas try to parse gzip as JSON and return 400 instead of 415.
+                if error.response.status_code not in (400, 415):
                     raise
                 self._accepts_gzip_requests = False
                 log.warning(

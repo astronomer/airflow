@@ -32,15 +32,10 @@ from airflow.models.errors import IMPORT_ERROR_FILENAME_MAX_LENGTH
 from airflow.utils.helpers import validate_key
 
 MAX_PUBLICATION_BYTES = 16 * 1024 * 1024
-"""
-Largest request body the Dag parsing endpoints read, measured after any gzip Content-Encoding is decoded.
-
-Parse results use ``[execution_api] max_dag_parse_result_size_mib`` instead. A processor checks them
-against this limit until it reads the one the server advertises in ``MAX_PARSE_RESULT_BYTES_HEADER``.
-"""
+"""Default decoded byte limit for parse results and fixed limit for all other Dag parsing requests."""
 
 MAX_PARSE_RESULT_BYTES_HEADER = "Airflow-Max-Parse-Result-Bytes"
-"""Response header on the Dag parsing endpoints giving the decoded parse-result limit in bytes."""
+"""Bundle catalog response header advertising the decoded parse-result limit in bytes."""
 
 
 class ParseWarning(StrictBaseModel):

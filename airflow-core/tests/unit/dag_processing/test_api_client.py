@@ -21,7 +21,9 @@ import gzip
 import json
 import math
 import runpy
+import sys
 from contextvars import Context
+from pathlib import Path
 from unittest import mock
 
 import httpx2
@@ -45,6 +47,7 @@ from airflow.dag_processing.api_client import (
 )
 from airflow.dag_processing.api_requested_work import ExecutionAPIWorkSource
 from airflow.dag_processing.bundles.local import LocalDagBundle
+from airflow.dag_processing.manager import DagFileInfo, DagFileStat, PendingDagPublication
 from airflow.dag_processing.parse_result_upload import GZIP_THRESHOLD_BYTES, encode_parse_result
 from airflow.sdk.api.client import API_RETRIES, Client
 from airflow.sdk.api.datamodels import _generated
@@ -1275,8 +1278,13 @@ def make_receipt(upload):
         ("gzip; q=0.001", True),
         ("gzip;q=1.000", True),
         ("gzip;q=0.0001", False),
+        ("gzip;q=0.５", False),
+        ("gzip;\u00a0q=0.5", False),
         ("gzip;q=2", False),
         ("gzip;q=", False),
+        ("gzip;q =0", False),
+        ("gzip;q=1;q=0", False),
+        ("gzip;invalid", False),
         ("identity", False),
         ("", False),
     ],
@@ -1307,22 +1315,39 @@ def test_only_the_bundle_catalog_sets_gzip_support(make_client, make_registratio
     assert not client.accepts_gzip_requests
 
 
+MIB = 1024 * 1024
+
+
 @pytest.mark.parametrize(
     ("header", "limit"),
     [
-        pytest.param(str(32 * 1024 * 1024), 32 * 1024 * 1024, id="advertised"),
-        pytest.param(None, 16 * 1024 * 1024, id="missing"),
-        pytest.param("0", 16 * 1024 * 1024, id="zero"),
-        pytest.param("32 MiB", 16 * 1024 * 1024, id="malformed"),
+        pytest.param(str(8 * MIB), 8 * MIB, id="lower"),
+        pytest.param("0" * 20 + str(8 * MIB), 8 * MIB, id="leading-zeros"),
+        pytest.param(None, 16 * MIB, id="missing"),
+        pytest.param("0", 16 * MIB, id="zero"),
+        pytest.param("32 MiB", 16 * MIB, id="malformed"),
+        pytest.param(b"\xb2", 16 * MIB, id="non-decimal-digit"),
+        pytest.param("８".encode(), 16 * MIB, id="non-ascii-decimal"),
+        pytest.param(b"\xa08", 16 * MIB, id="non-ascii-space"),
+        pytest.param(str(sys.maxsize), sys.maxsize, id="largest-byte-count"),
+        pytest.param(str(sys.maxsize + 1), 16 * MIB, id="unrepresentable-byte-count"),
+        pytest.param("9" * 4301, 16 * MIB, id="too-many-digits"),
     ],
 )
-def test_reads_the_parse_result_limit_from_the_bundle_catalog(
+def test_refreshes_the_parse_result_limit_from_the_bundle_catalog(
     make_client, make_registration_response, header, limit
 ):
-    headers = {"Airflow-Max-Parse-Result-Bytes": header} if header is not None else {}
-    client, _ = make_client(make_registration_response(), httpx2.Response(200, json=[], headers=headers))
+    name = "Airflow-Max-Parse-Result-Bytes"
+    client, _ = make_client(
+        make_registration_response(),
+        httpx2.Response(200, json=[], headers={name: str(32 * MIB)}),
+        httpx2.Response(200, json=[], headers={name: header} if header is not None else {}),
+    )
     client.register_job()
-    assert client.max_parse_result_bytes == 16 * 1024 * 1024
+    assert client.max_parse_result_bytes == 16 * MIB
+
+    client.get_bundles()
+    assert client.max_parse_result_bytes == 32 * MIB
 
     client.get_bundles()
     assert client.max_parse_result_bytes == limit
@@ -1373,6 +1398,8 @@ def test_resends_plain_json_when_a_server_cannot_decode_gzip(
         httpx2.Response(200, json=[], headers={"Accept-Encoding": "gzip"}),
         refusal,
         make_receipt(upload),
+        httpx2.Response(200, json=[], headers={"Accept-Encoding": "gzip"}),
+        make_receipt(upload),
     )
     client.register_job()
     client.get_bundles()
@@ -1383,6 +1410,44 @@ def test_resends_plain_json_when_a_server_cannot_decode_gzip(
     assert "Content-Encoding" not in requests[-1].headers
     assert requests[-1].content == upload.get_json()
     assert not client.accepts_gzip_requests
+
+    client.get_bundles()
+    assert client.accepts_gzip_requests
+    client.publish_parse_result(upload)
+    assert requests[-1].headers["Content-Encoding"] == "gzip"
+
+
+@pytest.mark.parametrize("plain_retry", [False, True], ids=["gzip", "plain-resend"])
+def test_proxy_rejection_reports_the_size_of_the_refused_request(
+    make_client, make_registration_response, plain_retry
+):
+    upload = make_upload(compress=True)
+    assert upload.gzipped
+    client, requests = make_client(
+        make_registration_response(),
+        httpx2.Response(200, json=[], headers={"Accept-Encoding": "gzip"}),
+        *([httpx2.Response(415)] if plain_retry else []),
+        httpx2.Response(413, text="Request Entity Too Large"),
+        lambda request: make_receipt(DagParseResultBody.model_validate_json(request.content)),
+    )
+    client.register_job()
+    client.get_bundles()
+    manager = create_manager(max_runs=1, api_client=client)
+    file = DagFileInfo(bundle_name="bundle-a", rel_path=Path("dag.py"))
+    manager._pending_publications[file] = PendingDagPublication(
+        upload=upload, stat=DagFileStat(), refresh_generation=0
+    )
+
+    manager._publish_pending_results()
+
+    refused, report = requests[-2:]
+    assert refused.content == (upload.get_json() if plain_retry else upload.content)
+    assert DagParseResultBody.model_validate_json(report.content).import_errors == {
+        "dag.py": (
+            "The parsing result was not published: the API server or a proxy refused the request as too large "
+            f"(HTTP 413, {len(refused.content)} bytes sent, {upload.decoded_size} bytes decoded)."
+        )
+    }
 
 
 @pytest.mark.parametrize(

@@ -64,38 +64,24 @@ def test_encodes_once_compressing_only_large_results_gzip_shrinks(source, compre
     assert upload.content == (gzip.compress(plain, compresslevel=1, mtime=0) if gzipped else plain)
     assert upload.get_json() == plain
     assert upload.decoded_size == len(plain)
-    assert upload.decode() == body
-    assert (
-        upload.attempt_id,
-        upload.dispatch_sequence,
-        upload.bundle_name,
-        upload.relative_fileloc,
-        upload.bundle_version,
-        upload.bundle_revision,
-        upload.parse_duration,
-    ) == (
-        body.attempt_id,
-        body.dispatch_sequence,
-        body.bundle_name,
-        body.relative_fileloc,
-        body.bundle_version,
-        body.bundle_revision,
-        body.parse_duration,
-    )
+    assert DagParseResultBody.model_validate_json(upload.get_json()) == body
+    assert upload.attempt_id == body.attempt_id
+    assert upload.dispatch_sequence == body.dispatch_sequence
+    assert upload.bundle_version == body.bundle_version
+    assert upload.bundle_revision == body.bundle_revision
+    assert upload.parse_duration == body.parse_duration
 
 
 @pytest.mark.parametrize("compress", [False, True])
 def test_refuses_a_result_over_the_decoded_limit(compress):
     body = make_body("x" * GZIP_THRESHOLD_BYTES)
-    size = len(body.model_dump_json().encode())
+    plain = body.model_dump_json().encode()
+    size = len(plain)
 
     with pytest.raises(PublicationTooLargeError) as error:
         encode_parse_result(body, compress=compress, max_bytes=size - 1)
     assert (error.value.size, error.value.limit) == (size, size - 1)
-    assert (
-        encode_parse_result(body, compress=compress, max_bytes=size).get_json()
-        == body.model_dump_json().encode()
-    )
+    assert encode_parse_result(body, compress=compress, max_bytes=size).get_json() == plain
 
 
 @mock.patch.object(gzip, "compress", autospec=True)

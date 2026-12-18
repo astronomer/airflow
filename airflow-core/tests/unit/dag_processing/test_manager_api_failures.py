@@ -50,7 +50,7 @@ from airflow.sdk import DAG, timezone
 from airflow.serialization.serialized_objects import LazyDeserializedDAG
 
 from tests_common.test_utils.config import conf_vars
-from unit.dag_processing.requested_work_helpers import create_manager
+from unit.dag_processing.requested_work_helpers import create_manager, decode_parse_result
 
 
 @pytest.mark.db_test
@@ -102,7 +102,7 @@ def test_failed_parse_publishes_an_error_and_ages_out_prior_dags(
     client.get_bundles.return_value = []
 
     def publish(upload):
-        receipt = publish_parse_result(job.id, upload.decode(), session=session, token=token)
+        receipt = publish_parse_result(job.id, decode_parse_result(upload), session=session, token=token)
         if lose_acknowledgment and client.publish_parse_result.call_count == 1:
             raise httpx2.ReadTimeout("Lost publication acknowledgment")
         return receipt
@@ -134,7 +134,7 @@ def test_failed_parse_publishes_an_error_and_ages_out_prior_dags(
     processor.close.assert_called_once_with()
     assert not manager._processors
     pending = manager._pending_publications[file]
-    report = pending.upload.decode()
+    report = decode_parse_result(pending.upload)
     assert pending.upload.attempt_id == processor.id
     assert report.dispatch_sequence == processor.dispatch_sequence
     assert manager._dispatch_sequence == processor.dispatch_sequence
@@ -252,7 +252,7 @@ def test_failed_parse_with_unrepresentable_diagnostic_does_not_stop_other_files(
     assert manager._file_stats[long_file].last_attempt_time is not None
     assert manager._file_stats[short_file].import_errors == 1
     client.publish_parse_result.assert_called_once()
-    assert client.publish_parse_result.call_args.args[0].relative_fileloc == "b.py"
+    assert decode_parse_result(client.publish_parse_result.call_args.args[0]).relative_fileloc == "b.py"
     for processor in processes:
         processor.close.assert_called_once_with()
 
@@ -329,7 +329,7 @@ def test_failed_parse_is_reported_at_once_as_an_unavailable_result(
         manager._collect_results()
 
     processor.close.assert_called_once_with()
-    body = manager._pending_publications[file].upload.decode()
+    body = decode_parse_result(manager._pending_publications[file].upload)
     assert body.serialized_dags == []
     assert body.import_errors == {"a.py": f"The parsing result was not published: {reason}."}
     assert body.result_unavailable

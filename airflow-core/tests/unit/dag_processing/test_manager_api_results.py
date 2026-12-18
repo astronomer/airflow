@@ -27,7 +27,7 @@ from airflow.dag_processing.api_client import DagProcessorAPIClient
 from airflow.dag_processing.manager import DagFileInfo
 from airflow.dag_processing.processor import DagFileParsingResult, DagFileProcessorProcess, DagParseSource
 
-from unit.dag_processing.requested_work_helpers import create_manager
+from unit.dag_processing.requested_work_helpers import create_manager, decode_parse_result
 
 
 @pytest.mark.parametrize("outcome", ["parsed", "callback", "failed", "stale", "stale_failure"])
@@ -60,7 +60,7 @@ def test_api_result_collection_does_not_create_database_session(
     processor.close.assert_called_once_with()
     assert not manager._processors
     if outcome in {"parsed", "failed"}:
-        body = manager._pending_publications[file].upload.decode()
+        body = decode_parse_result(manager._pending_publications[file].upload)
         assert body.attempt_id == processor.id
         assert body.dispatch_sequence == processor.dispatch_sequence
         assert body.bundle_revision == processor.parse_source.bundle_revision

@@ -41,7 +41,7 @@ from airflow.dag_processing.bundles.manager import _load_bundle_config_snapshot
 from airflow.dag_processing.manager import DagFileProcessorManager
 
 from tests_common.test_utils.config import conf_vars
-from unit.dag_processing.requested_work_helpers import create_manager
+from unit.dag_processing.requested_work_helpers import create_manager, decode_parse_result
 
 
 def _create_client(*bundle_names: str):
@@ -171,7 +171,7 @@ def test_parsing_loop_publishes_through_the_api_without_database_calls(
     published = []
 
     def publish_parse_result(upload):
-        published.append(upload.decode())
+        published.append(decode_parse_result(upload))
         return DagParseResultResponse(attempt_id=upload.attempt_id, accepted_at=timezone.utcnow())
 
     client.publish_parse_result.side_effect = publish_parse_result

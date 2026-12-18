@@ -30,6 +30,7 @@ from cadwyn import VersionedAPIRouter
 from fastapi import HTTPException, Request, Security, status
 from fastapi.dependencies.utils import get_dependant, get_parameterless_sub_dependant, solve_dependencies
 from fastapi.exceptions import RequestValidationError
+from fastapi.params import Security as SecurityParam
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import selectinload
 from starlette.requests import ClientDisconnect
@@ -79,7 +80,7 @@ from airflow.models.dagwarning import DagWarning
 from airflow.models.errors import ParseImportError
 from airflow.sdk.importers.base import DagSourceCode  # noqa: SDK001
 from airflow.serialization.serialized_objects import LazyDeserializedDAG
-from airflow.utils.sqlalchemy import with_row_locks
+from airflow.utils.sqlalchemy import get_dialect_name, with_row_locks
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -96,9 +97,11 @@ if TYPE_CHECKING:
 ACCEPTED_REQUEST_ENCODINGS = "gzip"
 """Advertised in ``Accept-Encoding`` response headers (RFC 7694) so processors know to compress."""
 
+_MYSQL_MEDIUMTEXT_MAX_BYTES = 2**24 - 1
+
 
 def get_max_parse_result_bytes() -> int:
-    """Read the decoded size limit for parse results from ``[execution_api] max_dag_parse_result_size_mib``."""
+    """Return the configured limit for decoded parse results in bytes."""
     mib = conf.getint("execution_api", "max_dag_parse_result_size_mib")
     if mib < 1:
         raise ValueError(f"[execution_api] max_dag_parse_result_size_mib must be at least 1, not {mib}")
@@ -106,22 +109,12 @@ def get_max_parse_result_bytes() -> int:
 
 
 def _get_max_gzip_bytes(limit: int) -> int:
-    """
-    Bound the bytes sent for a gzip body whose decoded size is within ``limit``.
-
-    Incompressible input grows under deflate by under 0.1% plus a fixed header, so this admits a valid
-    near-limit result while the decoded size remains the real limit.
-    """
+    """Allow about 0.1% deflate overhead plus gzip headers for incompressible input."""
     return limit + limit // 1024 + 1024
 
 
 def _build_too_large_error(limit: int, *, size: int | None = None, decoded: bool = False) -> HTTPException:
-    """
-    Refuse a body over ``limit``; ``size`` is its decoded size when the request declares it.
-
-    The processor reads ``limit`` from the detail, as the replica refusing a result may enforce a lower
-    limit than the one the processor read from another replica's catalog.
-    """
+    """Report this replica's limit and the decoded size when declared."""
     body = "Decoded request body" if decoded else "Request body"
     of_size = f" of {size} bytes" if size is not None else ""
     detail: dict[str, Any] = {
@@ -135,7 +128,7 @@ def _build_too_large_error(limit: int, *, size: int | None = None, decoded: bool
 
 
 class _GzipBodyDecoder:
-    """Decode a gzip body chunk by chunk, keeping only decoded bytes, up to ``limit``."""
+    """Decode a single gzip member incrementally, bounding the output size."""
 
     def __init__(self, limit: int) -> None:
         self._decompressor = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
@@ -166,11 +159,7 @@ def _invalid_gzip() -> HTTPException:
 
 
 async def _read_bounded_body(request: Request, *, limit: int, gzipped: bool) -> bytes:
-    """
-    Read the body, decoding gzip as it arrives, and refuse it once it is over ``limit``.
-
-    Only the returned bytes outlive the call, so the handler validates the body without a second copy.
-    """
+    """Enforce both wire and decoded size limits while streaming the request."""
     max_sent = _get_max_gzip_bytes(limit) if gzipped else limit
     decoder = _GzipBodyDecoder(limit) if gzipped else None
     body = bytearray()
@@ -185,7 +174,6 @@ async def _read_bounded_body(request: Request, *, limit: int, gzipped: bool) -> 
             else:
                 body += chunk
     except ClientDisconnect as error:
-        # FastAPI reports a body it could not read as a bad request rather than a server error.
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, detail="The client disconnected while sending the body"
         ) from error
@@ -198,15 +186,11 @@ def _accept_authorized_request() -> None:
 
 class DagParsingRoute(ExecutionAPIRoute):
     """
-    Refuse request bodies over the publication limit before they are read into memory.
+    Enforce decoded request limits before FastAPI parses the body.
 
-    Parse results are limited by ``[execution_api] max_dag_parse_result_size_mib``, which every response
-    advertises in ``MAX_PARSE_RESULT_BYTES_HEADER``; the other endpoints by ``MAX_PUBLICATION_BYTES``.
-    A gzip-encoded body is decoded while it is read. The limit applies to its decoded size, and the bytes
-    sent may exceed it only by deflate's overhead on incompressible input.
-
-    FastAPI solves dependencies only after it has read the body, so the route's security dependencies
-    are solved first here: an unauthenticated caller cannot make the server decompress anything.
+    The bundle catalog advertises the configured parse-result limit. Other requests use
+    ``MAX_PUBLICATION_BYTES``. FastAPI normally reads the body before resolving dependencies,
+    so run security checks first to prevent unauthenticated decompression.
     """
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
@@ -215,10 +199,11 @@ class DagParsingRoute(ExecutionAPIRoute):
         authorization = get_dependant(
             path=self.path_format, call=_accept_authorized_request, scope="function"
         )
-        for depends in self.dependencies[::-1]:
-            authorization.dependencies.insert(
-                0, get_parameterless_sub_dependant(depends=depends, path=self.path_format)
-            )
+        for depends in self.dependencies:
+            if isinstance(depends, SecurityParam):
+                authorization.dependencies.append(
+                    get_parameterless_sub_dependant(depends=depends, path=self.path_format)
+                )
 
         async def authorize(request: Request) -> None:
             async with AsyncExitStack() as stack:
@@ -261,7 +246,7 @@ class DagParsingRoute(ExecutionAPIRoute):
                 }
 
             async def receive() -> Message:
-                # Hand the body over rather than keep a reference to it for the whole request.
+                # Drop the route's reference before validation.
                 if pending:
                     return {"type": "http.request", "body": pending.pop(), "more_body": False}
                 return await request.receive()
@@ -334,15 +319,31 @@ def publish_parse_result(
     source_key = hashlib.sha256(
         json.dumps(["parse", body.bundle_name, body.relative_fileloc]).encode()
     ).hexdigest()
-    # A resent attempt is answered from its receipt without validating its Dags again. Attempt IDs are
-    # never reused, so a committed receipt for this attempt is final without the Job lock.
+    # Attempt IDs are unique, so a matching receipt is final even without the Job lock.
     _validate_job(job_id, token, session=session, for_update=False)
     receipt = session.get(DagProcessorPublicationReceipt, (job_id, source_key))
     if receipt is not None:
         if receipt.attempt_id == body.attempt_id:
             return _build_replay_response(receipt, payload_hash)
-        # The recheck under the Job lock must read the row again, not this copy.
+        # Force a fresh read under the Job lock.
         session.expunge(receipt)
+
+    if get_dialect_name(session) == "mysql":
+        for source in body.source_codes:
+            if source.source_code is None:
+                continue
+            size = len(source.source_code.encode("utf-8"))
+            if size > _MYSQL_MEDIUMTEXT_MAX_BYTES:
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={
+                        "reason": "invalid_dag",
+                        "message": (
+                            f"Dag source code is {size} bytes, exceeding the MySQL MEDIUMTEXT limit "
+                            f"of {_MYSQL_MEDIUMTEXT_MAX_BYTES} bytes."
+                        ),
+                    },
+                )
 
     dags = [LazyDeserializedDAG(data=document) for document in body.serialized_dags]
     dag_ids = [dag.dag_id for dag in dags]
@@ -356,7 +357,10 @@ def publish_parse_result(
         if receipt.attempt_id == body.attempt_id:
             return _build_replay_response(receipt, payload_hash)
         if body.dispatch_sequence <= receipt.dispatch_sequence:
-            raise HTTPException(status.HTTP_409_CONFLICT, detail={"reason": "publication_superseded"})
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail={"reason": "publication_superseded", "dispatch_sequence": receipt.dispatch_sequence},
+            )
 
     bundle = session.scalar(
         select(DagBundleModel).where(DagBundleModel.name == body.bundle_name).with_for_update(key_share=True)

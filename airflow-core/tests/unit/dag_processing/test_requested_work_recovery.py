@@ -54,6 +54,7 @@ from airflow.dag_processing.processor import DagFileParsingResult, DagFileProces
 from tests_common.test_utils.config import conf_vars
 from unit.dag_processing.requested_work_helpers import (
     create_manager,
+    decode_parse_result,
     get_api_work_source,
     make_work,
 )
@@ -832,7 +833,7 @@ def test_priority_claims_on_an_archive_with_a_dropped_member_are_settled(
     manager._publish_pending_results()
     source.flush()
 
-    assert client.publish_parse_result.call_args.args[0].decode().parsed_definitions == [
+    assert decode_parse_result(client.publish_parse_result.call_args.args[0]).parsed_definitions == [
         "archive.zip/good.py"
     ]
     client.acknowledge_work.assert_called_once_with("priority", work)

@@ -32,6 +32,7 @@ import jwt
 import pytest
 import uvicorn
 from fastapi import HTTPException
+from opentelemetry import propagate
 from sqlalchemy import select, update
 from sqlalchemy.engine import make_url
 from tenacity import wait_none
@@ -40,7 +41,7 @@ from uuid6 import uuid7
 from airflow.api_fastapi.app import create_app
 from airflow.api_fastapi.auth.tokens import JWTGenerator, JWTValidator
 from airflow.api_fastapi.execution_api.app import lifespan
-from airflow.api_fastapi.execution_api.datamodels.dag_parsing import DagParseResultBody
+from airflow.api_fastapi.execution_api.datamodels.dag_parsing import DagParseResultBody, ParseSourceCode
 from airflow.api_fastapi.execution_api.datamodels.job import DagParseTokenBody, JobState, TerminalJobState
 from airflow.callbacks.callback_requests import DagCallbackRequest
 from airflow.configuration import conf
@@ -51,7 +52,13 @@ from airflow.dag_processing.api_client import (
 )
 from airflow.dag_processing.api_requested_work import ExecutionAPIWorkSource
 from airflow.dag_processing.bundles.local import LocalDagBundle
-from airflow.dag_processing.manager import DagFileProcessorManager, _describe_oversized_result
+from airflow.dag_processing.manager import (
+    DagFileInfo,
+    DagFileProcessorManager,
+    DagFileStat,
+    PendingDagPublication,
+    _describe_oversized_result,
+)
 from airflow.dag_processing.parse_result_upload import GZIP_THRESHOLD_BYTES, encode_parse_result
 from airflow.jobs.job import Job
 from airflow.models.callback import DagProcessorCallback
@@ -59,6 +66,7 @@ from airflow.models.dag import DagModel
 from airflow.models.dag_processor_publication_receipt import DagProcessorPublicationReceipt
 from airflow.models.dagbag import DagPriorityParsingRequest
 from airflow.models.dagbundle import DagBundleModel
+from airflow.models.errors import ParseImportError
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.team import Team
 from airflow.models.variable import Variable
@@ -271,23 +279,39 @@ class RecordingTransport(LostAcknowledgmentTransport):
         return super().handle_request(request)
 
 
+def test_catalog_extracts_trace_context_once(api_url, provision_token, mocker):
+    with DagProcessorAPIClient(
+        base_url=api_url, token_file=provision_token(), hostname="processor-1"
+    ) as processor:
+        processor.register_job()
+        extract = mocker.spy(propagate, "extract")
+        processor.get_bundles()
+        extract.assert_called_once()
+
+
+def make_parse_result(
+    dag: SDKDAG, *, filename: str = "large.py", source: str = "# large"
+) -> DagParseResultBody:
+    dag.fileloc = f"/worker/{filename}"
+    dag.relative_fileloc = filename
+    return DagParseResultBody(
+        attempt_id=uuid7(),
+        dispatch_sequence=1,
+        bundle_name="bundle-a",
+        relative_fileloc=filename,
+        parse_duration=0.1,
+        serialized_dags=[LazyDeserializedDAG.from_dag(dag).data],
+        source_codes=[ParseSourceCode(source_code=source, language="python")],
+        dag_source_indexes={dag.dag_id: 0},
+    )
+
+
 def test_compressed_publication_survives_a_lost_acknowledgment_over_http(api_url, provision_token, session):
     transport = RecordingTransport("/parse-results")
     session.merge(DagBundleModel(name="bundle-a"))
     session.commit()
     dag = SDKDAG("large_published", schedule=None, doc_md="x" * GZIP_THRESHOLD_BYTES * 4)
-    dag.fileloc = "/worker/large.py"
-    dag.relative_fileloc = "large.py"
-    body = DagParseResultBody(
-        attempt_id=uuid7(),
-        dispatch_sequence=1,
-        bundle_name="bundle-a",
-        relative_fileloc="large.py",
-        parse_duration=0.1,
-        serialized_dags=[LazyDeserializedDAG.from_dag(dag).data],
-        source_codes=[{"source_code": "# large", "language": "python"}],
-        dag_source_indexes={dag.dag_id: 0},
-    )
+    body = make_parse_result(dag)
     with DagProcessorAPIClient(
         base_url=api_url, token_file=provision_token(), hostname="processor-1", transport=transport
     ) as processor:
@@ -311,6 +335,45 @@ def test_compressed_publication_survives_a_lost_acknowledgment_over_http(api_url
     assert session.scalar(select(DagProcessorPublicationReceipt)).accepted_at == receipt.accepted_at
 
 
+@conf_vars({("workers", "execution_api_retries"): "2", ("workers", "execution_api_retry_wait_max"): "0"})
+def test_lower_limit_on_retry_preserves_committed_publication(api_url, provision_token, session):
+    session.merge(DagBundleModel(name="bundle-a"))
+    session.commit()
+    dag = SDKDAG("retry_after_commit", schedule=None)
+    body = make_parse_result(dag, filename="retry.py", source="#" + "x" * 1024**2)
+    file = DagFileInfo(bundle_name=body.bundle_name, rel_path=Path(body.relative_fileloc))
+    transport = LostAcknowledgmentTransport("/parse-results")
+    with DagProcessorAPIClient(
+        base_url=api_url, token_file=provision_token(), hostname="processor-1", transport=transport
+    ) as processor:
+        manager = DagFileProcessorManager(
+            max_runs=1, api_client=processor, work_source=ExecutionAPIWorkSource(processor)
+        )
+        manager._dispatch_sequence = body.dispatch_sequence
+        with conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "2"}):
+            processor.register_job()
+            processor.get_bundles()
+            upload = encode_parse_result(
+                body, compress=processor.accepts_gzip_requests, max_bytes=processor.max_parse_result_bytes
+            )
+            manager._pending_publications[file] = PendingDagPublication(
+                upload=upload, stat=DagFileStat(num_dags=1), refresh_generation=0
+            )
+            manager._publish_pending_results()
+            assert transport.lost
+            assert file in manager._pending_publications
+
+        with conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "1"}):
+            manager._publish_pending_results()
+            manager._publish_pending_results()
+
+    assert not manager._pending_publications
+    assert session.scalar(select(DagProcessorPublicationReceipt)).attempt_id == body.attempt_id
+    assert session.scalar(select(ParseImportError).where(ParseImportError.filename == "retry.py")) is None
+    assert manager._file_stats[file].num_dags == 1
+    assert manager._file_stats[file].import_errors == 0
+
+
 @pytest.mark.parametrize("compress", [False, True], ids=["plain", "gzip"])
 def test_publication_over_16_mib_is_stored_with_the_32_mib_setting_over_http(
     api_url, provision_token, session, compress
@@ -320,18 +383,7 @@ def test_publication_over_16_mib_is_stored_with_the_32_mib_setting_over_http(
     with SDKDAG("over_16_mib", schedule=None) as dag:
         for index in range(1800):
             EmptyOperator(task_id=f"task_{index}", doc_md="x" * 10_000)
-    dag.fileloc = "/worker/large.py"
-    dag.relative_fileloc = "large.py"
-    body = DagParseResultBody(
-        attempt_id=uuid7(),
-        dispatch_sequence=1,
-        bundle_name="bundle-a",
-        relative_fileloc="large.py",
-        parse_duration=0.1,
-        serialized_dags=[LazyDeserializedDAG.from_dag(dag).data],
-        source_codes=[{"source_code": "# large", "language": "python"}],
-        dag_source_indexes={dag.dag_id: 0},
-    )
+    body = make_parse_result(dag)
     with (
         conf_vars({("execution_api", "max_dag_parse_result_size_mib"): "32"}),
         DagProcessorAPIClient(
@@ -366,18 +418,7 @@ def test_replica_with_a_lower_limit_reports_the_limit_it_enforces_over_http(
     with SDKDAG("over_1_mib", schedule=None) as dag:
         for index in range(150):
             EmptyOperator(task_id=f"task_{index}", doc_md="x" * 10_000)
-    dag.fileloc = "/worker/large.py"
-    dag.relative_fileloc = "large.py"
-    body = DagParseResultBody(
-        attempt_id=uuid7(),
-        dispatch_sequence=1,
-        bundle_name="bundle-a",
-        relative_fileloc="large.py",
-        parse_duration=0.1,
-        serialized_dags=[LazyDeserializedDAG.from_dag(dag).data],
-        source_codes=[{"source_code": "# large", "language": "python"}],
-        dag_source_indexes={dag.dag_id: 0},
-    )
+    body = make_parse_result(dag)
     with DagProcessorAPIClient(
         base_url=api_url, token_file=provision_token(), hostname="processor-1"
     ) as processor:
@@ -403,9 +444,7 @@ def test_replica_with_a_lower_limit_reports_the_limit_it_enforces_over_http(
     assert detail["limit"] == 1024 * 1024
     # Only a plain body declares its decoded size; a gzip body is refused partway through decoding.
     assert detail.get("size") == (None if compress else upload.decoded_size)
-    assert _describe_oversized_result(
-        refusal.value, upload.decoded_size, processor.max_parse_result_bytes
-    ) == (
+    assert _describe_oversized_result(detail, upload.decoded_size, processor.max_parse_result_bytes) == (
         f"its {upload.decoded_size} bytes exceed the API server's 1048576-byte publication limit, "
         "set by [execution_api] max_dag_parse_result_size_mib, although another replica advertised "
         "2097152 bytes; set the same limit on every API server replica"

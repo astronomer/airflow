@@ -616,24 +616,26 @@ The API checks bundle access and Dag ownership before accepting a result and nev
 processor's source paths. When the API refuses a result for its content or size, the processor
 publishes an import error for the file instead.
 
+.. _dag-processor-parse-result-size-limit:
+
 Parse result size limit
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-The API server accepts parse results up to ``[execution_api] max_dag_parse_result_size_mib``
-(16 MiB by default), measured as decoded JSON. Inventories and other processor requests stay at
-16 MiB. Processors read the limit from the bundle catalog at startup and on each bundle refresh
-check, and report a larger result as an import error without sending it.
+``[execution_api] max_dag_parse_result_size_mib`` limits decoded JSON to 16 MiB by default.
+Other processor requests, including bundle inventories, retain their 16 MiB limit. Processors
+read the limit from the bundle catalog at startup and on each refresh check. They report
+oversized results as import errors without uploading them.
 
-Raise the limit only as far as your largest Dag files need. Each API server worker can hold several
-copies of a result while it stores it, and storing a large result can take longer than
-``[workers] execution_api_timeout`` even when its compressed upload is small. Raise that timeout for
-Dag processors too; otherwise they resend the result, which the API server answers from the first
-request's receipt.
+Set the same limit on all API server replicas and restart them. Each API server worker may hold
+several copies of a result in memory. If storing large results causes processors to time out
+and retry, increase ``[workers] execution_api_timeout`` on the processors.
 
-Set the same value on every API server replica and restart them; processors pick it up on their next
-catalog read. While replicas disagree, a replica with a lower limit refuses larger results and the
-import error names its limit. A proxy's request size limit applies to the compressed bytes and
-produces a generic "too large" import error.
+During a rollout, an import error names the limit the rejecting replica enforced. A rejected
+retry leaves any committed result intact. Proxies limit bytes on the wire. If an HTTP 413
+omits the server limit, the error shows the decoded size and, when available, the size sent.
+
+On MySQL, each captured source file must fit in ``MEDIUMTEXT`` (16,777,215 UTF-8 bytes),
+even when the parse result limit is higher.
 
 Isolated deployment example
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
