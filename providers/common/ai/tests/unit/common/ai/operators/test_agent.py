@@ -99,6 +99,7 @@ from airflow.providers.common.ai.operators.agent import (
     _raised_by_durable_execution,
 )
 from airflow.providers.common.ai.operators.llm import LLMOperator
+from airflow.providers.common.ai.policies.routing import ModelOption
 from airflow.providers.common.ai.sandbox.base import (
     HOLDER_TAG,
     OWNER_TAG,
@@ -117,6 +118,11 @@ from airflow.providers.common.ai.toolsets.sandbox import SandboxToolset, _SpecFa
 from airflow.providers.common.ai.toolsets.sql import SQLToolset
 from airflow.providers.common.ai.utils.logging import MODEL_NAME_XCOM_KEY, SKILLS_XCOM_KEY
 from airflow.providers.common.ai.utils.prompt_cache import PromptCaching
+from airflow.providers.common.ai.utils.routing import (
+    MODEL_ROUTE_KEY,
+    MODEL_ROUTE_XCOM_KEY,
+    ROUTING_PROMPT_CHARS,
+)
 from airflow.providers.common.ai.utils.toolset_base import MaskingToolset
 from airflow.providers.common.ai.utils.toolsets import find_toolset
 from airflow.providers.common.ai.utils.usage_budget import (
@@ -128,6 +134,7 @@ from airflow.providers.common.ai.utils.usage_budget import (
 from airflow.providers.common.compat.sdk import (
     DAG,
     AirflowException,
+    AirflowNotFoundException,
     AirflowOptionalProviderFeatureException,
     BaseHook,
     task,
@@ -152,6 +159,7 @@ from unit.common.ai.durable.memory_storage import MemoryStorage
 from unit.common.ai.durable.skill_scripts import load_run_then_answer, write_counting_skill
 from unit.common.ai.durable.test_capability import Calls
 from unit.common.ai.notifiers import RecordingNotifier
+from unit.common.ai.routing_parts import RoutedConnections, picks, routing, says
 from unit.common.ai.sandbox.fake_network import refuse_open_network
 from unit.common.ai.sandbox.fake_tags import TaggedBackend
 from unit.common.ai.skills_xcom_parts import GET_CONTEXT, FakeTaskInstance
@@ -356,6 +364,7 @@ class TestAgentOperatorTemplateFields:
             "agent_params",
             "message_history",
             "usage_limits",
+            "model_routing",
         }
         assert set(AgentOperator.template_fields) == expected
 
@@ -5877,3 +5886,475 @@ class TestNotifierChecks:
                 op.execute({})
 
         hook.get_hook.assert_not_called()
+
+
+def _routed_op(**kwargs) -> AgentOperator:
+    return AgentOperator(
+        **{
+            "task_id": "t",
+            "prompt": "Why did the load fail?",
+            "llm_conn_id": "default_model",
+            "model_routing": routing(),
+            **kwargs,
+        }
+    )
+
+
+def _connections(**models) -> RoutedConnections:
+    return RoutedConnections(
+        **{
+            "decision_model": picks("simple"),
+            "cheap_model": says("from cheap"),
+            "strong_model": says("from strong"),
+            "default_model": says("from default"),
+            **models,
+        }
+    )
+
+
+def _pushes(context) -> dict[str, Any]:
+    return {c.kwargs["key"]: c.kwargs["value"] for c in context["task_instance"].xcom_push.call_args_list}
+
+
+def _lookup_tools(live: dict[str, int]) -> FunctionToolset:
+    def my_tool() -> str:
+        live["tool"] += 1
+        return "tool-result"
+
+    return FunctionToolset(tools=[my_tool], id="tools")
+
+
+def _calls_tool_then_fails_once():
+    return _tool_then_answer([True], {"model": 0, "tool": 0})
+
+
+def _cancelled(messages, info) -> ModelResponse:
+    raise _make_run_cancelled()
+
+
+class TestAgentOperatorModelRouting:
+    def test_confident_choice_runs_the_agent_on_that_connection(self):
+        connections = _connections()
+        context = _make_context()
+
+        with connections.patched():
+            output = _routed_op().execute(context=context)
+
+        assert output == "from cheap"
+        assert connections.requests == ["decision_model", "cheap_model"]
+        assert _pushes(context)[MODEL_ROUTE_XCOM_KEY] == {
+            "options": {
+                "simple": {"connection": "cheap_model", "description": "A one-step answer."},
+                "complex": {"connection": "strong_model", "description": "Several systems."},
+            },
+            "choice": "simple",
+            "connection": "cheap_model",
+            "reason": "confident",
+            "error": None,
+            "proposed": "simple",
+            "confidence": 0.9,
+            "probabilities": {"simple": 0.9},
+            "min_confidence": 0.7,
+            "model": ANY,
+            "usage": ANY,
+            "reused": False,
+        }
+
+    @pytest.mark.parametrize(
+        ("router", "reason", "error"),
+        [
+            pytest.param(picks("simple", confidence=0.5), "below_threshold", None, id="below-the-bar"),
+            pytest.param(picks("simple", confidence=None), "missing_confidence", None, id="no-confidence"),
+            pytest.param(_unavailable, "error", "ModelHTTPError", id="provider-error"),
+            pytest.param(picks("neither"), "error", "UnexpectedModelBehavior", id="invalid-answers"),
+        ],
+    )
+    def test_default_is_used_when(self, router, reason, error):
+        connections = _connections(decision_model=router)
+        context = _make_context()
+
+        with connections.patched():
+            output = _routed_op().execute(context=context)
+
+        assert output == "from default"
+        route = _pushes(context)[MODEL_ROUTE_XCOM_KEY]
+        assert (route["choice"], route["connection"]) == (None, "default_model")
+        assert (route["reason"], route["error"]) == (reason, error)
+
+    @pytest.mark.enable_redact
+    def test_router_sees_only_names_descriptions_and_the_excerpt(self, monkeypatch):
+        """Real connections and hooks, so their hosts and passwords are there to leak."""
+        conn_ids = ["route_decision", "route_cheap", "route_strong", "route_default"]
+        for conn_id in conn_ids:
+            monkeypatch.setenv(
+                f"AIRFLOW_CONN_{conn_id.upper()}",
+                json.dumps(
+                    {
+                        "conn_type": "pydanticai",
+                        "host": f"https://{conn_id}.internal.example.com",
+                        "password": f"password-of-{conn_id}",
+                        "extra": {"model": "openai:gpt-test"},
+                    }
+                ),
+            )
+        seen: list[str] = []
+        router = picks("simple")
+
+        def capture(messages, info):
+            seen.extend(
+                [
+                    ModelMessagesTypeAdapter.dump_json(messages).decode(),
+                    str(info.instructions),
+                    json.dumps([tool.parameters_json_schema for tool in info.output_tools]),
+                ]
+            )
+            return router(messages, info)
+
+        def get_conn(hook):
+            return FunctionModel(capture if hook.llm_conn_id == "route_decision" else _answer)
+
+        options = {
+            "simple": ModelOption(llm_conn_id="route_cheap", description="A one-step answer."),
+            "complex": ModelOption(llm_conn_id="route_strong", description="Several systems."),
+        }
+        op = _routed_op(
+            prompt="P" * ROUTING_PROMPT_CHARS + "BEYOND-THE-BOUND",
+            llm_conn_id="route_default",
+            system_prompt="SYSTEM-PROMPT-TEXT",
+            model_routing=routing(llm_conn_id="route_decision", options=options),
+        )
+
+        with patch.object(PydanticAIHook, "get_conn", autospec=True, side_effect=get_conn):
+            op.execute(context=_make_context())
+
+        request = "".join(seen)
+        for hidden in [*conn_ids, "internal.example.com", "password-of", "SYSTEM-PROMPT-TEXT", "BEYOND"]:
+            assert hidden not in request
+        assert "P" * ROUTING_PROMPT_CHARS in request
+        assert "A one-step answer." in request
+        assert "Several systems." in request
+
+    @pytest.mark.parametrize(
+        ("router", "simple_conn", "hook"),
+        [
+            pytest.param(
+                picks("simple", confidence=0.1),
+                "cheap_model",
+                ("default_model", {"model_id": "openai:m", "fallback_conn_ids": ["backup"]}),
+                id="default",
+            ),
+            pytest.param(picks("simple"), "cheap_model", ("cheap_model", None), id="chosen"),
+            pytest.param(
+                picks("simple"),
+                "default_model",
+                ("default_model", {"model_id": "openai:m", "fallback_conn_ids": ["backup"]}),
+                id="option-naming-the-default",
+            ),
+        ],
+    )
+    def test_model_id_and_fallbacks_apply_to_the_default_only(self, router, simple_conn, hook):
+        options = {
+            "simple": ModelOption(llm_conn_id=simple_conn, description="A one-step answer."),
+            "complex": ModelOption(llm_conn_id="strong_model", description="Several systems."),
+        }
+        connections = _connections(decision_model=router)
+        op = _routed_op(
+            model_routing=routing(options=options), model_id="openai:m", fallback_conn_ids=["backup"]
+        )
+
+        with connections.patched():
+            op.execute(context=_make_context())
+
+        assert connections.hooks == [("decision_model", None), hook]
+
+    def test_missing_router_connection_fails_before_generation(self):
+        connections = _connections()
+        del connections.models["decision_model"]
+
+        with connections.patched(), pytest.raises(AirflowNotFoundException, match="decision_model"):
+            _routed_op().execute(context=_make_context())
+
+        assert connections.requests == []
+
+    def test_usage_covers_both_calls(self, task_state_store_accessor):
+        """The router answers through an output tool, which ``tool_calls_limit`` does not count."""
+        context = _make_context(task_state_store=task_state_store_accessor)
+
+        with _connections().patched():
+            _routed_op(usage_limits={"tool_calls_limit": 0}).execute(context=context)
+
+        pushes = _pushes(context)
+        assert (pushes["usage"]["requests"], pushes["usage"]["tool_calls"]) == (2, 0)
+        assert pushes[MODEL_ROUTE_XCOM_KEY]["usage"]["requests"] == 1
+
+    def test_request_limit_counts_the_routing_call(self, task_state_store_accessor):
+        connections = _connections()
+
+        with connections.patched(), pytest.raises(UsageLimitExceeded):
+            _routed_op(usage_limits={"request_limit": 1}).execute(
+                context=_make_context(task_state_store=task_state_store_accessor)
+            )
+
+        assert connections.requests == ["decision_model"]
+
+    def test_limit_hit_by_routing_fails_and_reports_usage(self, task_state_store_accessor):
+        connections = _connections()
+        context = _make_context(task_state_store=task_state_store_accessor)
+
+        with connections.patched(), pytest.raises(UsageLimitExceeded):
+            _routed_op(usage_limits={"total_tokens_limit": 1}).execute(context=context)
+
+        assert connections.requests == ["decision_model"]
+        pushes = _pushes(context)
+        assert pushes["usage"]["requests"] == 1
+        assert MODEL_ROUTE_XCOM_KEY not in pushes
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="durable execution is on by default only from 3.3")
+    def test_durable_retry_reuses_the_choice_and_does_not_repeat_tools(self, task_state_store_accessor):
+        live = {"tool": 0}
+        agent_model = _calls_tool_then_fails_once()
+        connections = _connections(
+            decision_model=picks("simple", "complex"), cheap_model=agent_model, strong_model=agent_model
+        )
+
+        with connections.patched():
+            with pytest.raises(RuntimeError, match="transient"):
+                _routed_op(retries=2, toolsets=[_lookup_tools(live)]).execute(
+                    context=_durable_context(task_state_store_accessor)
+                )
+            context = _durable_context(task_state_store_accessor, try_number=2)
+            output = _routed_op(retries=2, toolsets=[_lookup_tools(live)]).execute(context=context)
+
+        assert output == "done"
+        assert live == {"tool": 1}
+        assert connections.requests.count("decision_model") == 1
+        assert "strong_model" not in connections.requests
+        route = context["ti"].xcom_push.call_args_list[0].kwargs["value"]
+        assert (route["connection"], route["reused"]) == ("cheap_model", True)
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="the task state store needs 3.3+")
+    def test_same_with_an_airflow_durability_capability(self, task_state_store_accessor):
+        live = {"tool": 0}
+        agent_model = _calls_tool_then_fails_once()
+        connections = _connections(
+            decision_model=picks("simple", "complex"), cheap_model=agent_model, strong_model=agent_model
+        )
+
+        with connections.patched():
+            for try_number in (1, 2):
+                context = _durable_context(task_state_store_accessor, try_number=try_number)
+                context["task_instance"].id = f"routed-capability-{try_number}"
+                op = _routed_op(
+                    retries=2, toolsets=[_lookup_tools(live)], capabilities=[AirflowDurability(name="t")]
+                )
+                with (
+                    patch(
+                        "airflow.providers.common.ai.durable.journal.get_current_context",
+                        autospec=True,
+                        return_value=context,
+                    ),
+                    pytest.raises(RuntimeError, match="transient") if try_number == 1 else nullcontext(),
+                ):
+                    op.execute(context=context)
+
+        assert live == {"tool": 1}
+        assert connections.requests.count("decision_model") == 1
+        assert "strong_model" not in connections.requests
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="durable execution is on by default only from 3.3")
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            pytest.param({"prompt": "Something else."}, id="prompt"),
+            pytest.param({"model_routing": routing(min_confidence=0.8)}, id="options"),
+        ],
+    )
+    def test_durable_retry_with_changed_input_chooses_again(self, task_state_store_accessor, caplog, changes):
+        connections = _connections(decision_model=picks("simple", "complex"), cheap_model=_unavailable)
+
+        with connections.patched():
+            with pytest.raises(ModelHTTPError):
+                _routed_op(retries=2).execute(context=_durable_context(task_state_store_accessor))
+            output = _routed_op(retries=2, **changes).execute(
+                context=_durable_context(task_state_store_accessor, try_number=2)
+            )
+
+        assert output == "from strong"
+        assert connections.requests.count("decision_model") == 2
+        assert "changed since the connection was picked" in caplog.text
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="the task state store needs 3.3+")
+    def test_retry_without_durable_chooses_again(self, task_state_store_accessor):
+        connections = _connections(decision_model=picks("simple", "complex"), cheap_model=_unavailable)
+
+        with connections.patched():
+            with pytest.raises(ModelHTTPError):
+                _routed_op(retries=2, durable=False).execute(
+                    context=_durable_context(task_state_store_accessor)
+                )
+            output = _routed_op(retries=2, durable=False).execute(
+                context=_durable_context(task_state_store_accessor, try_number=2)
+            )
+
+        assert output == "from strong"
+        assert connections.requests.count("decision_model") == 2
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="durable execution is on by default only from 3.3")
+    def test_error_choice_is_kept_for_the_retry(self, task_state_store_accessor):
+        live = {"tool": 0}
+        router_answers = [_unavailable, picks("simple")]
+        agent_model = _calls_tool_then_fails_once()
+        connections = _connections(
+            decision_model=lambda messages, info: router_answers.pop(0)(messages, info),
+            default_model=agent_model,
+            cheap_model=agent_model,
+        )
+
+        with connections.patched():
+            with pytest.raises(RuntimeError, match="transient"):
+                _routed_op(retries=2, toolsets=[_lookup_tools(live)]).execute(
+                    context=_durable_context(task_state_store_accessor)
+                )
+            _routed_op(retries=2, toolsets=[_lookup_tools(live)]).execute(
+                context=_durable_context(task_state_store_accessor, try_number=2)
+            )
+
+        assert live == {"tool": 1}
+        assert connections.requests.count("decision_model") == 1
+        assert "cheap_model" not in connections.requests
+
+    def test_cancelled_routing_stores_nothing(self):
+        from pydantic_ai import RunCancelled
+
+        storage = MemoryStorage()
+        connections = _connections(decision_model=_cancelled)
+        context = _make_context()
+
+        with (
+            connections.patched(),
+            patch.object(AgentOperator, "_build_durable_storage", autospec=True, return_value=storage),
+            pytest.raises(RunCancelled),
+        ):
+            _routed_op(durable=True).execute(context=context)
+
+        assert MODEL_ROUTE_KEY not in storage.entries
+        assert "usage" in _pushes(context)
+        assert connections.requests == ["decision_model"]
+
+    def test_cancelled_agent_run_keeps_the_choice_with_the_journal(self):
+        from pydantic_ai import RunCancelled
+
+        storage = MemoryStorage()
+
+        with (
+            _connections(cheap_model=_cancelled).patched(),
+            patch.object(AgentOperator, "_build_durable_storage", autospec=True, return_value=storage),
+            pytest.raises(RunCancelled),
+        ):
+            _routed_op(durable=True).execute(context=_make_context())
+
+        assert storage.entries[MODEL_ROUTE_KEY]["connection"] == "cheap_model"
+
+    def test_failed_save_fails_before_generation(self):
+        storage = MemoryStorage()
+        storage.refuse = {MODEL_ROUTE_KEY}
+        connections = _connections()
+
+        with (
+            connections.patched(),
+            patch.object(AgentOperator, "_build_durable_storage", autospec=True, return_value=storage),
+            pytest.raises(RuntimeError, match="Could not store which connection"),
+        ):
+            _routed_op(durable=True).execute(context=_make_context())
+
+        assert connections.requests == ["decision_model"]
+
+    def test_retry_with_journal_steps_but_no_record_warns(self, caplog):
+        storage = MemoryStorage()
+        connections = _connections(cheap_model=_calls_tool_then_fails_once())
+
+        with (
+            connections.patched(),
+            patch.object(AgentOperator, "_build_durable_storage", autospec=True, return_value=storage),
+        ):
+            with pytest.raises(RuntimeError, match="transient"):
+                _routed_op(durable=True, toolsets=[_lookup_tools({"tool": 0})]).execute(
+                    context=_make_context()
+                )
+            assert "no usable model routing pick" not in caplog.text
+            del storage.entries[MODEL_ROUTE_KEY]
+            _routed_op(durable=True, toolsets=[_lookup_tools({"tool": 0})]).execute(context=_make_context())
+
+        assert "no usable model routing pick" in caplog.text
+
+    def test_routing_failure_logs_the_status_but_not_the_message(self, caplog):
+        with _connections(decision_model=_unavailable).patched():
+            _routed_op().execute(context=_make_context())
+
+        assert "Model routing failed with ModelHTTPError (status 503)" in caplog.text
+        assert "unavailable" not in caplog.text
+
+    def test_record_is_deleted_on_success(self):
+        storage = MemoryStorage()
+
+        with (
+            _connections().patched(),
+            patch.object(AgentOperator, "_build_durable_storage", autospec=True, return_value=storage),
+        ):
+            _routed_op(durable=True).execute(context=_make_context())
+
+        assert MODEL_ROUTE_KEY in storage.saves()
+        assert storage.entries == {}
+
+    @patch("airflow.providers.common.ai.durable.journal.AIRFLOW_V_3_3_PLUS", False)
+    @patch("airflow.providers.common.ai.operators.agent.AIRFLOW_V_3_3_PLUS", False)
+    def test_file_journal_keeps_steps_and_choice_together(self, tmp_path):
+        live = {"tool": 0}
+        agent_model = _calls_tool_then_fails_once()
+        connections = _connections(
+            decision_model=picks("simple", "complex"), cheap_model=agent_model, strong_model=agent_model
+        )
+
+        with (
+            connections.patched(),
+            patch(
+                "airflow.providers.common.ai.durable.storage._get_base_path",
+                autospec=True,
+                return_value=tmp_path,
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="transient"):
+                _routed_op(durable=True, toolsets=[_lookup_tools(live)]).execute(context=_make_context())
+            [journal] = tmp_path.iterdir()
+            keys = set(json.loads(journal.read_text()))
+            assert MODEL_ROUTE_KEY in keys
+            assert build_step_key(0, 0) in keys
+            _routed_op(durable=True, toolsets=[_lookup_tools(live)]).execute(context=_make_context())
+
+        assert live == {"tool": 1}
+        assert connections.requests.count("decision_model") == 1
+        assert list(tmp_path.iterdir()) == []
+
+    def test_build_agent_uses_the_default_without_a_routing_call(self):
+        connections = _connections()
+
+        with connections.patched():
+            result = _routed_op().build_agent().run_sync("hi")
+
+        assert result.output == "from default"
+        assert connections.requests == ["default_model"]
+
+    def test_same_operator_instance_routes_each_attempt(self):
+        """The hook an earlier attempt cached is for that attempt's connection."""
+        op = _routed_op()
+
+        with _connections(decision_model=picks("simple", "complex")).patched():
+            outputs = [op.execute(context=_make_context()) for _ in range(2)]
+
+        assert outputs == ["from cheap", "from strong"]
+
+    def test_wrong_type_fails_in_execute(self):
+        op = _routed_op(model_routing={"llm_conn_id": "decision_model"})
+
+        with pytest.raises(TypeError, match="model_routing must be a ModelRouting"):
+            op.execute(context=_make_context())

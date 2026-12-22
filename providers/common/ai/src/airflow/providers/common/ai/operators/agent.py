@@ -40,7 +40,13 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
     durable_operation,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
+    ModelAPIError,
+    ModelHTTPError,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelResponse, ToolCallPart
 
 # Resolved at run time: pydantic-ai reads the durable operation's signature to build its schema.
@@ -51,6 +57,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
+from airflow.providers.common.ai.durable.base import RUNS_KEY
 from airflow.providers.common.ai.durable.capability import (
     DURABLE_UNIT_TOOLSETS,
     AirflowDurability,
@@ -87,9 +94,14 @@ from airflow.providers.common.ai.observability import (
     make_task_instance_run_key,
     stamp_identity_on_agent_spans,
 )
+from airflow.providers.common.ai.policies.routing import (
+    ModelOption,
+    ModelRouting,
+)
 from airflow.providers.common.ai.skills import AgentSkills
 from airflow.providers.common.ai.toolsets.logging import ToolLoggingCapability
 from airflow.providers.common.ai.toolsets.sandbox import SandboxToolset, refuse_none_output
+from airflow.providers.common.ai.utils.decision import described_choices
 from airflow.providers.common.ai.utils.logging import (
     MODEL_NAME_XCOM_KEY,
     format_usage_for_xcom,
@@ -108,6 +120,16 @@ from airflow.providers.common.ai.utils.output_type import (
     rehydrate_pydantic_output,
 )
 from airflow.providers.common.ai.utils.prompt_cache import PromptCaching
+from airflow.providers.common.ai.utils.routing import (
+    MODEL_ROUTE_KEY,
+    MODEL_ROUTE_XCOM_KEY,
+    ROUTING_INSTRUCTIONS,
+    build_route,
+    build_unrecorded_route,
+    fingerprint_route,
+    is_route,
+    routing_excerpt,
+)
 from airflow.providers.common.ai.utils.toolset_base import ensure_masked
 from airflow.providers.common.ai.utils.toolsets import iter_toolsets
 from airflow.providers.common.ai.utils.usage import coerce_usage_limits
@@ -164,6 +186,7 @@ if TYPE_CHECKING:
     from airflow.sdk import Context
     from airflow.sdk.execution_time.context import TaskStateStoreAccessor
     from airflow.sdk.execution_time.hitl import HITLUser
+__all__ = ["AgentOperator", "HITLReviewLink", "ModelOption", "ModelRouting"]
 
 # Task state store keys: the transcript of a run paused for tool approval, and, on Airflow 3.3,
 # a marker that this task instance has asked once. The store is keyed by Dag run, task and map
@@ -853,6 +876,15 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         render fails it before it asks; a delivery that raises, or takes more than 30
         seconds, is logged and the task keeps waiting.
 
+    **Model routing** (experimental):
+
+    :param model_routing: A
+        :class:`~airflow.providers.common.ai.policies.routing.ModelRouting` that lets a
+        decision model pick which connection runs the whole agent, once per run. The pick is
+        kept across durable retries and review resumes. ``llm_conn_id``, ``model_id`` and
+        ``fallback_conn_ids`` are the default, used when the decision model is unsure or
+        fails. See :ref:`howto/model-routing`. Default ``None``.
+
     :param serialize_output: If ``True``, an output that is itself a Pydantic ``BaseModel`` is
         dumped with ``model_dump()`` before being pushed to XCom, so ``date`` and ``Decimal``
         fields keep their types. Default ``False``: a model whose class the worker registers from
@@ -875,6 +907,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         "agent_params",
         "message_history",
         "usage_limits",
+        "model_routing",
     )
 
     # A mapped task reads this from the class, so it stays True there; __init__ narrows it per task.
@@ -898,6 +931,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         enable_tool_logging: bool = True,
         agent_params: dict[str, Any] | None = None,
         usage_limits: UsageLimits | dict[str, Any] | None = None,
+        model_routing: ModelRouting | None = None,
         durable: bool | None = None,
         cache_prompt: bool = True,
         message_history: list[ModelMessage] | str | bytes | None = None,
@@ -936,6 +970,9 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         self.capabilities = capabilities
         # No validation here -- see coerce_usage_limits() docstring for why.
         self.usage_limits = usage_limits
+        self.model_routing = model_routing
+        # The pick model_routing made for this run, set before the agent is built.
+        self._route: dict[str, Any] | None = None
         self.message_history = message_history
         self.emit_message_history = (
             message_history is not None if emit_message_history is None else emit_message_history
@@ -1280,6 +1317,8 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
     @cached_property
     def llm_hook(self) -> PydanticAIHook:
         """Return PydanticAIHook for the configured LLM connection."""
+        if self._route is not None and self._route["connection"] != self.llm_conn_id:
+            return PydanticAIHook.get_hook(self._route["connection"])
         hook_params = {
             "model_id": self.model_id,
             "fallback_conn_ids": self.fallback_conn_ids,
@@ -1300,7 +1339,8 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         field (``system_prompt``, ``llm_conn_id``, ``model_id`` and the rest) is used as
         written. Only ``execute`` acts on tool approval, so outside a task, a run that calls a
         tool requiring approval ends with a ``DeferredToolRequests`` as its output instead of
-        an answer.
+        an answer. Outside a task, ``model_routing`` makes no pick, so the agent is built on
+        the default connection.
         """
         return self._build_agent()
 
@@ -1742,6 +1782,147 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         """Attributes for every span the agent emits: the task instance, and whether the run is durable."""
         return {**build_run_identity_attributes(ti), "airflow.common_ai.durable": self._is_durable_run}
 
+    def _replays_on_retry(self) -> bool:
+        """Whether a retry replays a journal, this operator's or an ``AirflowDurability`` capability's."""
+        return self._is_durable_run or _contains_capability(self._declared_capabilities, AirflowDurability)
+
+    def _route_storage(self, context: Context) -> DurableStorageProtocol | None:
+        """Return where the ``model_routing`` pick is kept, or ``None`` when only this process has it."""
+        # The journal's own instance: the ObjectStorage one caches its file, so a second
+        # instance would overwrite what the first wrote.
+        if self._durable_journal is not None:
+            return self._durable_journal.storage
+        if AIRFLOW_V_3_3_PLUS:
+            return self._build_durable_storage(context) if "task_state_store" in context else None
+        return self._build_durable_storage(context) if self._replays_on_retry() else None
+
+    def _get_model_routing(self) -> ModelRouting | None:
+        """Return ``model_routing``, refusing anything that is not a :class:`ModelRouting`."""
+        # Not checked in __init__: model_routing is a template field.
+        routing = self.model_routing
+        if routing is not None and not isinstance(routing, ModelRouting):
+            raise TypeError(f"model_routing must be a ModelRouting, got {type(routing).__name__}.")
+        return routing
+
+    def _use_route(self, context: Context, route: dict[str, Any], *, reused: bool) -> None:
+        """Run the agent on the connection ``route`` picked."""
+        self._route = route
+        # An earlier attempt in this process may have built it for another connection.
+        self.__dict__.pop("llm_hook", None)
+        self.log.info(
+            "Model routing: connection %r (choice: %s, reason: %s, confidence: %s, reused: %s)",
+            route["connection"],
+            route["choice"] or "default",
+            route["reason"],
+            route["confidence"],
+            reused,
+        )
+        if route["connection"] != self.llm_conn_id and (self.model_id or self.fallback_conn_ids):
+            self.log.info(
+                "model_id and fallback_conn_ids apply to the default connection only, so they are not used."
+            )
+        if self.do_xcom_push:
+            value = {key: item for key, item in route.items() if key != "fingerprint"}
+            context["task_instance"].xcom_push(key=MODEL_ROUTE_XCOM_KEY, value={**value, "reused": reused})
+
+    def _choose_connection(
+        self, context: Context, run_usage: RunUsage, usage_limits: UsageLimits | None
+    ) -> None:
+        """Ask the ``model_routing`` decision model which connection runs the agent, once per run."""
+        self._route = None
+        if (routing := self._get_model_routing()) is None:
+            return
+        # A durable run resumed after tool approval keeps its pick, whatever renders now.
+        if self._usage_at_pause is not None:
+            self._restore_route(context)
+            return
+        fingerprint = fingerprint_route(
+            routing, self.prompt, default=(self.llm_conn_id, self.model_id, self.fallback_conn_ids)
+        )
+        storage = self._route_storage(context)
+        stored = storage.load_step(MODEL_ROUTE_KEY) if storage is not None else None
+        if is_route(stored) and self._replays_on_retry():
+            if stored["fingerprint"] == fingerprint:
+                self._use_route(context, stored, reused=True)
+                return
+            self.log.warning(
+                "The prompt or model_routing changed since the connection was picked, so it is picked "
+                "again. On another connection, the retry can run completed tool calls again."
+            )
+        elif self._replays_on_retry() and storage is not None and storage.load_step(RUNS_KEY) is not None:
+            self.log.warning(
+                "The journal holds an earlier agent run but no usable model routing pick, so the "
+                "connection is picked again. On another connection, completed tool calls can run again."
+            )
+
+        ti = context["task_instance"]
+        agent = PydanticAIHook.get_hook(routing.llm_conn_id).create_agent(
+            output_type=described_choices(
+                "ModelChoice", {name: option.description for name, option in routing.options.items()}
+            ),
+            instructions=ROUTING_INSTRUCTIONS,
+        )
+        stamp_identity_on_agent_spans(agent, self._span_attributes(ti))
+        before = copy_run_usage(run_usage)
+        result = error = None
+        try:
+            result, _ = self._run_tracked(
+                agent,
+                routing_excerpt(self.prompt),
+                run_usage=run_usage,
+                usage_limits=usage_limits,
+                run_id=f"{make_task_instance_run_key(ti)}-route",
+            )
+        except (ModelAPIError, UnexpectedModelBehavior, FallbackExceptionGroup) as e:
+            error = e
+            # Only the type and HTTP status: the message can carry connection details.
+            status = f" (status {e.status_code})" if isinstance(e, ModelHTTPError) else ""
+            self.log.warning(
+                "Model routing failed with %s%s; using the default connection.", type(e).__name__, status
+            )
+        except BaseException:
+            self._report_failed_run(context, run_usage)
+            raise
+        route = build_route(
+            routing,
+            default_conn_id=self.llm_conn_id,
+            fingerprint=fingerprint,
+            result=result,
+            error=error,
+            usage=subtract_run_usage(run_usage, before),
+        )
+        # Saved before the agent runs: a retry on another connection would run its tool calls again.
+        if storage is not None and not storage.save_step(MODEL_ROUTE_KEY, route):
+            self._report_failed_run(context, run_usage)
+            raise RuntimeError(
+                "Could not store which connection was chosen, so a retry or a resumed review could run "
+                "the agent on another one. The agent has not run yet."
+            )
+        self._use_route(context, route, reused=False)
+
+    def _restore_route(self, context: Context) -> None:
+        """Take up the connection picked before the task paused, without asking again."""
+        if (routing := self._get_model_routing()) is None:
+            return
+        storage = self._route_storage(context)
+        route = storage.load_step(MODEL_ROUTE_KEY) if storage is not None else None
+        if is_route(route):
+            self._use_route(context, route, reused=True)
+            return
+        self.log.warning("No stored model routing pick for this run; using the default connection.")
+        self._route = None
+        self.__dict__.pop("llm_hook", None)
+        if self.do_xcom_push:
+            context["task_instance"].xcom_push(
+                key=MODEL_ROUTE_XCOM_KEY,
+                value=build_unrecorded_route(routing, default_conn_id=self.llm_conn_id),
+            )
+
+    def _delete_route(self, context: Context) -> None:
+        """Delete the stored pick, once nothing will retry or resume the run."""
+        if self.model_routing is not None and (storage := self._route_storage(context)) is not None:
+            storage.delete_steps([MODEL_ROUTE_KEY])
+
     def _journal_scope(self) -> AbstractContextManager[DurableJournal | None]:
         """Run the code in the ``with`` block under the task's journal, when the task is durable."""
         return journal_scope(self._durable_journal) if self._durable_journal is not None else nullcontext()
@@ -1784,6 +1965,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         if self._is_durable_run:
             # Opened before the build, which reads it if pydantic-ai refuses the durable agent.
             self._durable_journal = self._open_journal(context)
+        self._choose_connection(context, run_usage, usage_limits)
         agent = self._build_agent_as_decided(approval_context=context)
         if self._is_durable_run:
             self._approval_steps = 0
@@ -1883,6 +2065,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
             self._durable_journal.cleanup()
             if self._tool_approval_answers_stored and (store := context.get("task_state_store")) is not None:
                 self._delete_approval_state(store, _TOOL_APPROVAL_ANSWERS_KEY)
+        self._delete_route(context)
         self._clear_usage_budget(context)
         return output
 
@@ -2104,6 +2287,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
             else copy_run_usage(run_usage)
         )
 
+        self._restore_route(context)
         agent = self._build_agent()
         self._run_identity_attrs = self._span_attributes(ti)
         stamp_identity_on_agent_spans(agent, self._run_identity_attrs)
@@ -2407,6 +2591,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
             self._delete_review_answers(context)
         elif self._durable_off_reason is not None and "task_state_store" in context:
             self._delete_journal_of_changed_dag(context)
+        self._delete_route(context)
         self._clear_usage_budget(context)
 
     def _skip_downstream_on_reject(self, context: Context, error: HITLRejectException) -> None:
@@ -2441,6 +2626,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
             # The regeneration after round ``iteration`` is the journal's run ``iteration``, in this
             # process as on a retry that replays the rounds before it; run 0 made the first output.
             self._durable_journal = self._open_journal(context, first_run=iteration)
+        self._restore_route(context)
         try:
             with self._durable_review(context):
                 return super().resume_hitl_review(context, iteration, deadline, state_sha256, event)

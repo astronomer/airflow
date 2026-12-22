@@ -103,6 +103,8 @@ How it works
   offered the agent, where each came from (a local path, or a repository, path and commit) and the
   skill tools the agent called for each, under the namespaced key ``__AIRFLOW__COMMON_AI_SKILLS__``.
   See :ref:`agent-skills-observability`.
+* **Model routing.** An ``AgentOperator`` with ``model_routing`` pushes the connection picked
+  for the run, and why, under the ``model_route`` XCom key. See :doc:`model_routing`.
 * **Scope.** The ``run_id`` / ``usage`` XComs and the model name come from
   ``AgentOperator`` and ``LLMOperator`` and its subclasses (and their decorator forms).
   Those operators also stamp the ``airflow.*`` identity attributes on their spans, and so

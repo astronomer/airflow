@@ -252,6 +252,9 @@ Recover from failures
      - Moves to the next connection in ``fallback_conn_ids`` when a vendor's API
        returns an error.
      - None
+   * - :doc:`Model routing <model_routing>`
+     - A decision model picks which connection runs an agent (experimental).
+     - None
 
 Bring your own agent
 --------------------

@@ -25,10 +25,13 @@ from pydantic_ai.messages import ImageUrl
 from pydantic_ai.toolsets.function import FunctionToolset
 
 from airflow.providers.common.ai.decorators.agent import _AgentDecoratedOperator
+from airflow.providers.common.ai.policies.routing import ModelOption
 from airflow.providers.common.ai.toolsets.logging import ToolLoggingCapability
 from airflow.providers.common.ai.toolsets.sql import SQLToolset
 from airflow.providers.common.ai.utils.prompt_cache import PromptCaching
 from airflow.providers.common.ai.utils.toolset_base import MaskingToolset
+
+from unit.common.ai.routing_parts import RoutedConnections, picks, routing, says
 
 try:
     from airflow.sdk.serde import SUPPORTS_OPERATOR_DESERIALIZATION_WALKER as _CORE_WALKER
@@ -259,3 +262,26 @@ class TestAgentDecoratedOperator:
             llm_conn_id="my_llm",
         )
         assert op.durable is None
+
+    def test_model_routing_templates_render_and_route(self):
+        options = {
+            "simple": ModelOption(llm_conn_id="{{ params.cheap }}", description="{{ params.scope }}"),
+            "complex": ModelOption(llm_conn_id="strong_model", description="Several systems."),
+        }
+        op = _AgentDecoratedOperator(
+            task_id="test",
+            python_callable=lambda: "Why did the load fail?",
+            llm_conn_id="default_model",
+            model_routing=routing(options=options),
+        )
+        context = {**_make_context(), "params": {"cheap": "cheap_model", "scope": "Lookups."}}
+        connections = RoutedConnections(decision_model=picks("simple"), cheap_model=says("from cheap"))
+
+        op.render_template_fields(context)
+        with connections.patched():
+            output = op.execute(context=context)
+
+        assert output == "from cheap"
+        assert op.model_routing.options["simple"] == ModelOption(
+            llm_conn_id="cheap_model", description="Lookups."
+        )

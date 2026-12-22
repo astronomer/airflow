@@ -200,6 +200,10 @@ Where it fits in this provider
        deny, or ask. A ``HandleDeferredToolCalls`` handler asks the decision model for
        each call that needs approval and sends an unsure answer to the task's existing
        approval pause; see :ref:`howto/tool_approval_judge`.
+   * - Choosing the model for an agent
+     - Yes
+     - Which connection fits a task is a pick among the options you describe. See
+       :doc:`model_routing`.
 
 Reading the confidence
 ----------------------

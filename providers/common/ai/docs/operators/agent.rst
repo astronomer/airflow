@@ -252,7 +252,7 @@ review's regeneration is the exception, as it continues from the conversation (s
 Agent features
 --------------
 
-Five features have pages of their own:
+Six features have pages of their own:
 
 - :doc:`../message_history`: pass ``message_history`` to carry a conversation across runs.
 - :doc:`../durable_execution`: replay completed model and tool steps on retry instead of
@@ -263,6 +263,7 @@ Five features have pages of their own:
   single ``run_code`` tool the model drives by writing Python.
 - :doc:`../tool_approval`: mark tools that need a person's approval, and the task pauses before
   a marked call runs.
+- :doc:`../model_routing`: a decision model picks which connection runs the agent.
 
 .. _agent-durable-execution:
 
@@ -371,6 +372,8 @@ Parameters
 - ``prompt``: The prompt to send to the agent (operator) or the return value
   of the decorated function (decorator).
 - ``llm_conn_id``: Airflow connection ID for the LLM provider.
+- ``model_routing``: Let a decision model pick which connection runs the agent, with
+  ``llm_conn_id`` as the default (experimental). See :doc:`../model_routing`.
 - ``model_id``: Model identifier (e.g. ``"openai:gpt-6.1-sol"``). Overrides the
   connection's extra field.
 - ``system_prompt``: System-level instructions for the agent. Supports Jinja

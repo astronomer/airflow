@@ -309,6 +309,9 @@ With tool approval or HITL review, the reviewers' answers sit beside it under
 ``common_ai_tool_approval_answers`` and ``common_ai_hitl_review_answers``
 (:ref:`durable-approvals`).
 
+With ``model_routing``, the connection picked for the run is kept under
+``__commonai_model_route__`` (:doc:`model_routing`).
+
 Anyone who can read the Dag's task instances can read these entries through the REST API,
 with ``GET /api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/state-store``.
 For an agent task between its failed first attempt and its retry, the response lists these

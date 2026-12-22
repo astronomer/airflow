@@ -52,8 +52,8 @@ Pydantic AI toolsets, but the Pydantic AI class they inherit from can change.
    * - ``@task.agent`` and :class:`~airflow.providers.common.ai.operators.agent.AgentOperator`
      - Runs an agent with the model from ``llm_conn_id`` and the given toolsets, and
        returns its output as the task's return value. Some models arrive as dicts; see
-       :ref:`When a model arrives as a dict <structured-output-dict-shape>`. Code mode is
-       experimental; see below.
+       :ref:`When a model arrives as a dict <structured-output-dict-shape>`. Code mode and
+       ``model_routing`` are experimental; see below.
    * - Per-tool approval on ``AgentOperator`` (:doc:`tool_approval`)
      - On Airflow 3.3 and later, a call to a tool marked with Pydantic AI's approval API
        (``approval_required(...)`` on a toolset, or ``requires_approval=True`` on a
@@ -227,6 +227,11 @@ Everything this provider ships that is not in the table above is experimental.
        (:doc:`approval_gates`)
      - Whether the confidence gate keeps this shape or becomes part of a wider decision
        policy is still open.
+   * - :class:`~airflow.providers.common.ai.policies.routing.ModelRouting`,
+       :class:`~airflow.providers.common.ai.policies.routing.ModelOption` and
+       ``model_routing`` on ``AgentOperator`` and ``@task.agent``
+       (:doc:`model_routing`)
+     - New; the options and what the model is shown may change with use.
    * - Batch engines from other packages: ``BatchAdapter``, ``register_adapter()`` and the
        ``airflow.providers.common.ai.batch_adapters`` entry point
        (:doc:`operators/llm_batch`)

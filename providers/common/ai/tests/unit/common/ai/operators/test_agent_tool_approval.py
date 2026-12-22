@@ -58,11 +58,13 @@ from airflow.providers.common.ai.operators.agent import (
 from airflow.providers.common.ai.sandbox.base import SandboxBackend
 from airflow.providers.common.ai.toolsets.sandbox import SandboxToolset
 from airflow.providers.common.ai.toolsets.sql import SQLToolset
+from airflow.providers.common.ai.utils.routing import MODEL_ROUTE_KEY, MODEL_ROUTE_XCOM_KEY
 from airflow.providers.common.ai.utils.usage_budget import USAGE_BUDGET_KEY, dump_run_usage
 from airflow.providers.standard.exceptions import HITLTimeoutError
 
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_3_PLUS, AIRFLOW_V_3_4_PLUS
 from unit.common.ai.notifiers import CallbackNotifier, RecordingNotifier
+from unit.common.ai.routing_parts import RoutedConnections, picks, routing, says
 from unit.common.ai.tool_parts import is_tool_result
 
 pytestmark = pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="Per-tool approval needs Airflow 3.3+.")
@@ -873,6 +875,115 @@ class TestResume:
 
         pushed = {c.kwargs["key"]: c.kwargs["value"] for c in ctx["task_instance"].xcom_push.call_args_list}
         assert pushed["usage"]["requests"] == 1
+
+
+class TestModelRouting:
+    """A resume runs on the connection picked before the pause, without asking again."""
+
+    @pytest.mark.parametrize("durable", [True, False], ids=["durable", "not-durable"])
+    def test_resume_uses_the_stored_choice(self, durable):
+        shop, store = _Shop(), _FakeTaskStateStore()
+        connections = RoutedConnections(
+            decision_model=picks("simple", "complex"), cheap_model=_lookup_and_refund
+        )
+
+        def operator(prompt: str) -> AgentOperator:
+            return AgentOperator(
+                task_id="t",
+                prompt=prompt,
+                llm_conn_id="llm",
+                toolsets=[shop.toolset()],
+                model_routing=routing(),
+                durable=durable,
+            )
+
+        with connections.patched():
+            paused = _pause(operator("Refund order 1"), _context(store))
+            resume = operator("Refund order 1, asked again")
+            output = getattr(resume, paused.method_name)(_context(store), **paused.kwargs, event=APPROVE)
+
+        assert "refunded order 1" in output
+        assert connections.requests.count("decision_model") == 1
+        assert set(connections.requests) == {"decision_model", "cheap_model"}
+        assert MODEL_ROUTE_KEY not in store.data
+
+    @pytest.mark.parametrize("durable", [True, False], ids=["durable", "not-durable"])
+    @pytest.mark.parametrize(
+        "record",
+        [pytest.param(None, id="missing"), pytest.param({"connection": "cheap_model"}, id="corrupted")],
+    )
+    def test_resume_without_a_record_uses_the_default(self, durable, record, caplog):
+        """Such as a task that paused before model_routing was added to it."""
+        shop, store = _Shop(), _FakeTaskStateStore()
+        connections = RoutedConnections(llm=_lookup_and_refund, decision_model=says("unused"))
+
+        def operator(**kwargs) -> AgentOperator:
+            return AgentOperator(
+                task_id="t",
+                prompt="Refund order 1",
+                llm_conn_id="llm",
+                toolsets=[shop.toolset()],
+                durable=durable,
+                **kwargs,
+            )
+
+        with connections.patched():
+            paused = _pause(operator(), _context(store))
+            if record is not None:
+                store.data[MODEL_ROUTE_KEY] = record
+            resume = operator(model_routing=routing())
+            # As on an instance that already ran, whose old pick must not carry over.
+            resume._route = {"connection": "cheap_model"}
+            context = _context(store)
+            output = getattr(resume, paused.method_name)(context, **paused.kwargs, event=APPROVE)
+
+        assert "refunded order 1" in output
+        assert set(connections.requests) == {"llm"}
+        assert "No stored model routing pick" in caplog.text
+        pushes = {
+            c.kwargs["key"]: c.kwargs["value"] for c in context["task_instance"].xcom_push.call_args_list
+        }
+        assert pushes[MODEL_ROUTE_XCOM_KEY] == {
+            "options": {
+                "simple": {"connection": "cheap_model", "description": "A one-step answer."},
+                "complex": {"connection": "strong_model", "description": "Several systems."},
+            },
+            "choice": None,
+            "connection": "llm",
+            "reason": "no_record",
+            "error": None,
+            "proposed": None,
+            "confidence": None,
+            "probabilities": None,
+            "min_confidence": 0.7,
+            "model": None,
+            "usage": None,
+            "reused": False,
+        }
+
+    @pytest.mark.parametrize("stored", [True, False], ids=["stored", "no-record"])
+    @pytest.mark.parametrize("durable", [True, False], ids=["durable", "not-durable"])
+    def test_resume_with_an_invalid_model_routing_fails(self, durable, stored):
+        shop, store = _Shop(), _FakeTaskStateStore()
+        connections = RoutedConnections(decision_model=picks("simple"), cheap_model=_lookup_and_refund)
+
+        def operator(model_routing) -> AgentOperator:
+            return AgentOperator(
+                task_id="t",
+                prompt="Refund order 1",
+                llm_conn_id="llm",
+                toolsets=[shop.toolset()],
+                model_routing=model_routing,
+                durable=durable,
+            )
+
+        with connections.patched():
+            paused = _pause(operator(routing()), _context(store))
+            if not stored:
+                del store.data[MODEL_ROUTE_KEY]
+            resume = operator({"llm_conn_id": "decision_model"})
+            with pytest.raises(TypeError, match="model_routing must be a ModelRouting"):
+                getattr(resume, paused.method_name)(_context(store), **paused.kwargs, event=APPROVE)
 
 
 class _NoopBackend(SandboxBackend):
