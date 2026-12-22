@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -180,6 +181,77 @@ class TestStreamResultsToJsonlMissingRows:
         assert missing_rows[0]["status"] == "missing"
         assert counts["missing"] == 1
         assert diagnostics == MergeDiagnostics()
+
+
+class TestStreamResultsToJsonlUsageTotals:
+    @pytest.mark.parametrize(
+        ("items", "request_count", "expected"),
+        [
+            pytest.param(
+                [_success_item(0, "a"), _success_item(1, "b")],
+                2,
+                {"total_input_tokens": 20, "total_output_tokens": 10, "rows_without_usage": 0},
+                id="all_rows_have_usage",
+            ),
+            pytest.param(
+                [_success_item(0, "a"), _errored_item(1)],
+                3,
+                {"total_input_tokens": 10, "total_output_tokens": 5, "rows_without_usage": 2},
+                id="errored_and_missing_rows_have_no_usage",
+            ),
+            pytest.param(
+                [_errored_item(0), _errored_item(1)],
+                2,
+                {"rows_without_usage": 2},
+                id="no_row_has_usage",
+            ),
+            pytest.param(
+                [
+                    replace(
+                        _success_item(0, "a"),
+                        usage={"input_tokens": 10, "output_tokens": None, "details": {"cached": 3}},
+                    ),
+                    _success_item(1, "b"),
+                ],
+                2,
+                {"total_input_tokens": 20, "total_output_tokens": 5, "rows_without_usage": 0},
+                id="non_int_usage_values_are_ignored",
+            ),
+        ],
+    )
+    def test_logs_summed_usage_and_rows_without_usage(
+        self, destination, str_output_spec, caplog, items, request_count, expected
+    ):
+        stream_results_to_jsonl(
+            adapter=_FakeAdapter(items),
+            batch_id="batch_1",
+            output_spec=str_output_spec,
+            request_count=request_count,
+            custom_id_prefix="abc1234567890123",
+            destination=destination,
+        )
+
+        assert {"event": "Batch token usage total", "batch_id": "batch_1", **expected} in caplog
+
+    def test_duplicate_rows_are_not_added_twice(self, destination, str_output_spec, caplog):
+        items = [_success_item(0, "first"), _success_item(0, "duplicate")]
+
+        stream_results_to_jsonl(
+            adapter=_FakeAdapter(items),
+            batch_id="batch_1",
+            output_spec=str_output_spec,
+            request_count=1,
+            custom_id_prefix="abc1234567890123",
+            destination=destination,
+        )
+
+        assert {
+            "event": "Batch token usage total",
+            "batch_id": "batch_1",
+            "total_input_tokens": 10,
+            "total_output_tokens": 5,
+            "rows_without_usage": 0,
+        } in caplog
 
 
 class TestStreamResultsToJsonlAnomalies:

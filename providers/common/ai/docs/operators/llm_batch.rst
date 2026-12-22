@@ -101,6 +101,14 @@ returned when validation failed; ``error`` carries the provider's type, message 
 provider-side failures. The manifest's ``counts`` keys use the past tense (``succeeded``,
 ``errored``) while row statuses use the bare word; the other buckets spell the same.
 
+When the results are merged, the task also logs one ``Batch token usage total`` line with the
+summed ``usage`` of the rows that reported one (``total_input_tokens``, ``total_output_tokens``)
+and ``rows_without_usage``, the number of rows with no usage (for example ``missing`` rows, or
+providers that do not report it). The totals cover only the other rows, so a non-zero
+``rows_without_usage`` means they are a lower bound. Usage values that are not integers are
+skipped. A retry fetches the results again and logs the total again. The manifest and rows are
+unchanged.
+
 A downstream task reads the rows back from ``result_uri`` with
 :class:`~airflow.sdk.ObjectStoragePath` and rejoins them to its inputs on ``index``:
 

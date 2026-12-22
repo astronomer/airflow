@@ -223,6 +223,8 @@ def stream_results_to_jsonl(
     seen: set[int] = set()
     duplicate_result_count = 0
     out_of_range_result_count = 0
+    usage_totals: dict[str, int] = {}
+    rows_without_usage = 0
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("w") as fh:
@@ -251,12 +253,25 @@ def stream_results_to_jsonl(
             fh.write(json.dumps(row) + "\n")
             seen.add(raw.index)
             counts[row["status"]] += 1
+            if raw.usage is None:
+                rows_without_usage += 1
+            else:
+                for name, value in raw.usage.items():
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        usage_totals[name] = usage_totals.get(name, 0) + value
 
         for index in missing_indexes(seen, request_count):
             row = _row_for_missing(index, custom_id_prefix=custom_id_prefix)
             fh.write(json.dumps(row) + "\n")
             counts[STATUS_MISSING] += 1
+            rows_without_usage += 1
 
+    log.info(
+        "Batch token usage total",
+        batch_id=batch_id,
+        rows_without_usage=rows_without_usage,
+        **{f"total_{name}": value for name, value in usage_totals.items()},
+    )
     return counts, MergeDiagnostics(
         duplicate_result_count=duplicate_result_count,
         out_of_range_result_count=out_of_range_result_count,
