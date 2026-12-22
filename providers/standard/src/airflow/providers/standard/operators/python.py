@@ -17,9 +17,13 @@
 # under the License.
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import inspect
+import io
 import json
+import keyword
+import linecache
 import logging
 import os
 import re
@@ -114,6 +118,31 @@ def _parse_version_info(text: str) -> tuple[int, int, int, str, int]:
         raise ValueError(msg) from None
 
 
+def _compile_python_code(source: str, name: str) -> Callable[..., Any]:
+    """Return a callable that runs *source* as the body of a function whose parameters are its keyword arguments."""
+    source = textwrap.dedent(source)
+    # The hash keeps a Dag reparsed with edited code from showing stale lines in tracebacks.
+    filename = f"<python_code {name} {hashlib_wrapper.md5(source.encode()).hexdigest()[:8]}>"
+    body = ast.parse(source, filename).body
+    linecache.cache[filename] = (len(source), None, io.StringIO(source, newline=None).readlines(), filename)
+
+    def build(params: Iterable[str]) -> types.FunctionType:
+        module = ast.parse(f"def python_code({''.join(f'{p}, ' for p in params)}): pass")
+        module.body[0].body = body  # type: ignore[attr-defined]
+        code = compile(module, filename, "exec", dont_inherit=True).co_consts[0]
+        return types.FunctionType(code, {})
+
+    def run(**names: Any) -> Any:
+        names = {k: v for k, v in names.items() if k.isidentifier() and not keyword.iskeyword(k)}
+        return build(names)(**names)
+
+    def run_generator(**names: Any) -> Any:
+        return (yield from run(**names))
+
+    # Compiling now raises syntax errors when the Dag is parsed rather than when the task runs.
+    return run_generator if inspect.isgeneratorfunction(build(())) else run
+
+
 class _PythonVersionInfo(NamedTuple):
     """Provide the same interface as ``sys.version_info``."""
 
@@ -164,6 +193,8 @@ class PythonOperator(BaseAsyncOperator):
 
 
     :param python_callable: A reference to an object that is callable
+    :param python_code: Python source to run as a function body instead of a ``python_callable``.
+        The context and ``op_kwargs`` are its arguments; ``return`` sets the result. Not templated.
     :param op_args: a list of positional arguments that will get unpacked when
         calling your callable
     :param op_kwargs: a dictionary of keyword arguments that will get unpacked
@@ -192,7 +223,8 @@ class PythonOperator(BaseAsyncOperator):
     def __init__(
         self,
         *,
-        python_callable: Callable,
+        python_callable: Callable | None = None,
+        python_code: str | None = None,
         op_args: Collection[Any] | None = None,
         op_kwargs: Mapping[str, Any] | None = None,
         templates_dict: dict[str, Any] | None = None,
@@ -201,15 +233,28 @@ class PythonOperator(BaseAsyncOperator):
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        if python_code is not None:
+            if python_callable is not None:
+                raise ValueError("Pass either `python_callable` or `python_code`, not both")
+            if not isinstance(python_code, str):
+                raise TypeError(f"`python_code` must be a string, not {type(python_code).__name__}")
+            if op_args:
+                raise ValueError("`python_code` takes no `op_args`; pass values through `op_kwargs`")
+            python_callable = _compile_python_code(python_code, f"{self.dag_id}.{self.task_id}")
         if not callable(python_callable):
-            raise AirflowException("`python_callable` param must be callable")
+            raise AirflowException("`python_callable` param must be callable, or pass `python_code`")
         self.python_callable = python_callable
+        self.python_code = python_code
         self.op_args = op_args or ()
         self.op_kwargs = op_kwargs or {}
         self.templates_dict = templates_dict
         if templates_exts:
             self.template_ext = templates_exts
         self.show_return_value_in_logs = show_return_value_in_logs
+
+    @classmethod
+    def get_serialized_fields(cls):
+        return super().get_serialized_fields() | {"python_code"}
 
     @property
     def is_async(self) -> bool:

@@ -89,3 +89,11 @@ def test_extract_operator_code_enabled():
     assert "op_args" not in unknown_items[0]["properties"]
     assert "op_kwargs" not in unknown_items[0]["properties"]
     assert "task_id" in unknown_items[0]["properties"]
+
+
+def test_extract_operator_python_code():
+    operator = PythonOperator(task_id="taskid", python_code="return 1")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", AirflowProviderDeprecationWarning)
+        result = PythonExtractor(operator, source_code_enabled=True).extract()
+    assert result.job_facets["sourceCode"] == source_code_job.SourceCodeJobFacet("python", "return 1")

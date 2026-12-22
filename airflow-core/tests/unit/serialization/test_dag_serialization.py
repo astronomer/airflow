@@ -889,6 +889,8 @@ class TestStringifiedDAGs:
                 "start_trigger_args",
                 # Only needed at execution time; intentionally excluded
                 "returns_dag_result",
+                # PythonOperator field that is omitted when None, so not restored on the scheduler
+                "python_code",
             }
         else:  # Promised to be mapped by the assert above.
             assert isinstance(serialized_task, SerializedMappedOperator)

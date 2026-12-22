@@ -144,6 +144,25 @@ It can be used implicitly, such as with ``**kwargs``,
 but can also be used explicitly with ``get_current_context()``.
 In this case, the type hint can be used for static analysis.
 
+Python source instead of a callable
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For Dags not written in Python, such as YAML Dags, pass ``python_code`` instead of
+``python_callable``. It runs as the body of a function whose arguments are the context and
+``op_kwargs``, so ``return`` sets the result. Syntax errors are raised when the Dag is parsed, or
+for a mapped task when it runs. The source is not templated, so pass values in through ``op_kwargs``.
+``python_code`` works with ``PythonOperator``, ``BranchPythonOperator`` and ``ShortCircuitOperator``.
+
+.. code-block:: yaml
+
+    - id: scale
+      uses: airflow.providers.standard.operators.python.PythonOperator
+      with:
+        op_kwargs:
+          total: {$x: add}
+        python_code: |
+          return total * 10
+
 
 .. _howto/operator:PythonVirtualenvOperator:
 

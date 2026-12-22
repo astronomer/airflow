@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import linecache
 import logging
 import os
 import pickle
@@ -26,6 +27,7 @@ import re
 import shutil
 import sys
 import tempfile
+import traceback
 import warnings
 from collections import namedtuple
 from collections.abc import Generator
@@ -2742,3 +2744,83 @@ def test_python_version_info(mocker):
     assert result.releaselevel == sys.version_info.releaselevel
     assert result.serial == sys.version_info.serial
     assert list(result) == list(sys.version_info)
+
+
+@pytest.mark.skipif(not AIRFLOW_V_3_0_PLUS, reason="run_task needs the Airflow 3 task runner")
+def test_python_code_reads_context_and_op_kwargs(run_task):
+    task = PythonOperator(
+        task_id="inline",
+        python_code="""
+            import math
+
+            def scale(v):
+                return math.floor(v * factor)
+
+            factor = factor * 2
+            ti.xcom_push(key="seen_task_id", value=task_instance.task_id)
+            return [scale(v) for v in values]
+        """,
+        op_kwargs={"values": [1.5, 2.25], "factor": 5, "not-a-name": None, "from": None},
+    )
+
+    run_task(task)
+
+    assert run_task.state == TaskInstanceState.SUCCESS
+    run_task.xcom.assert_pushed("return_value", [15, 22])
+    run_task.xcom.assert_pushed("seen_task_id", "inline")
+
+
+@pytest.mark.skipif(not AIRFLOW_V_3_0_PLUS, reason="run_task needs the Airflow 3 task runner")
+def test_python_code_with_yield_returns_its_return_value(run_task):
+    task = PythonOperator(task_id="inline", python_code="yield 1\nreturn 2")
+
+    run_task(task)
+
+    assert run_task.state == TaskInstanceState.SUCCESS
+    run_task.xcom.assert_pushed("return_value", 2)
+
+
+@pytest.mark.skipif(not AIRFLOW_V_3_0_PLUS, reason="run_task needs the Airflow 3 task runner")
+def test_python_code_traceback_shows_source_line(run_task):
+    task = PythonOperator(task_id="inline", python_code="\n    x = 1\n    raise ValueError(f'bad {x}')\n")
+    PythonOperator(task_id="inline", python_code="\n    x = 2\n    raise ValueError('other')\n")
+
+    run_task(task)
+
+    assert isinstance(run_task.error, ValueError)
+    frame = traceback.extract_tb(run_task.error.__traceback__)[-1]
+    assert frame.lineno == 3
+    assert linecache.getline(frame.filename, frame.lineno) == "raise ValueError(f'bad {x}')\n"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        pytest.param({"python_code": "return ("}, SyntaxError, "was never closed", id="syntax"),
+        pytest.param({"python_code": "nonlocal x"}, SyntaxError, "nonlocal", id="compile"),
+        pytest.param({"python_code": 5}, TypeError, "must be a string", id="not-str"),
+        pytest.param(
+            {"python_code": "return 1", "python_callable": print}, ValueError, "not both", id="both"
+        ),
+        pytest.param({"python_code": "return 1", "op_args": [1]}, ValueError, "op_kwargs", id="op-args"),
+        pytest.param({}, AirflowException, "or pass `python_code`", id="neither"),
+    ],
+)
+def test_python_code_raises_at_init(kwargs, error, match):
+    with pytest.raises(error, match=match):
+        PythonOperator(task_id="inline", **kwargs)
+
+
+@pytest.mark.skipif(not AIRFLOW_V_3_0_PLUS, reason="LazyDeserializedDAG is Airflow 3 only")
+def test_python_code_is_serialized():
+    from airflow.sdk import DAG
+
+    with DAG("inline", schedule=None) as dag:
+        PythonOperator(task_id="plain", python_code="return 1")
+        PythonOperator.partial(task_id="mapped", python_code="return 2").expand(op_kwargs=[{}, {}])
+
+    tasks = {
+        t["__var"]["task_id"]: t["__var"] for t in LazyDeserializedDAG.from_dag(dag).data["dag"]["tasks"]
+    }
+    assert tasks["plain"]["python_code"] == "return 1"
+    assert tasks["mapped"]["partial_kwargs"]["python_code"] == "return 2"

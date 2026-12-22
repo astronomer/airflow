@@ -46,7 +46,9 @@ class PythonExtractor(BaseExtractor):
         return ["PythonOperator"]
 
     def _execute_extraction(self) -> OperatorLineage | None:
-        source_code = self.get_source_code(self.operator.python_callable)
+        source_code = getattr(self.operator, "python_code", None)
+        if source_code is None:
+            source_code = self.get_source_code(self.operator.python_callable)
         job_facet: dict = {}
         if self.source_code_enabled and source_code:
             job_facet = {
