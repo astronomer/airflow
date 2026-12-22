@@ -65,6 +65,7 @@ from airflow.providers.common.ai.utils.output_type import (
     rehydrate_pydantic_output,
 )
 from airflow.providers.common.ai.utils.prompt import describe_prompt
+from airflow.providers.common.ai.utils.prompt_cache import PromptCaching
 from airflow.providers.common.ai.utils.usage import coerce_usage_limits
 from airflow.providers.common.ai.utils.usage_budget import copy_run_usage, subtract_run_usage
 from airflow.providers.common.compat.notifier import BaseNotifier
@@ -119,8 +120,8 @@ class LLMOperator(CancellableAgentRunMixin, BaseOperator, LLMApprovalMixin, Usag
     a function or ``@dag``-decorated body cannot be deserialized from XCom.
 
     No tool runs in the task: the operator accepts no function tools, toolsets or
-    capabilities, makes one model call (repeated only when the output fails validation)
-    and returns its output. For an agent that calls tools, use
+    capabilities of its own (``cache_prompt`` adds only prompt caching), makes one
+    model call (repeated only when the output fails validation) and returns its output. For an agent that calls tools, use
     :class:`~airflow.providers.common.ai.operators.agent.AgentOperator`.
 
     Once ``_clear_usage_budget`` has run, nothing may fail the attempt (raising
@@ -167,6 +168,16 @@ class LLMOperator(CancellableAgentRunMixin, BaseOperator, LLMApprovalMixin, Usag
     :param output_retries: How many times the model is asked again when its output
         fails validation against ``output_type``. ``None`` (default) uses Pydantic AI's
         default.
+    :param cache_prompt: When ``True``, asks the provider to cache the system prompt and
+        the conversation so far, so a mapped task's other instances within the cache
+        lifetime read the shared prefix back at a fraction of the input price instead of
+        paying for it again. Turns on prompt caching for Anthropic models and for Bedrock
+        and OpenRouter models that support it; a no-op for OpenAI and Gemini, which cache
+        long prompts on their own. A provider's own cache settings in ``model_settings``
+        take precedence: setting any ``anthropic_cache*`` key leaves Anthropic caching
+        entirely to you, and a ``CachePoint`` in the prompt leaves all of it to you.
+        Default ``False``: a task that sends one request pays for the cache write and
+        never reads it back. Set it on mapped tasks that share the same ``system_prompt``.
     :param usage_limits: Optional pydantic-ai
         :class:`~pydantic_ai.usage.UsageLimits` enforced on the run, or a dict
         of the same fields (e.g.
@@ -279,6 +290,7 @@ class LLMOperator(CancellableAgentRunMixin, BaseOperator, LLMApprovalMixin, Usag
         output_type: OutputSpec[Any] | UnionType = str,
         model_settings: ModelSettings | None = None,
         output_retries: int | None = None,
+        cache_prompt: bool = False,
         usage_limits: UsageLimits | dict[str, Any] | None = None,
         require_approval: bool = False,
         approval_timeout: timedelta | None = None,
@@ -312,6 +324,7 @@ class LLMOperator(CancellableAgentRunMixin, BaseOperator, LLMApprovalMixin, Usag
         self._serialize_model_output = serialize_output or not _CORE_WALKER
         self.model_settings = model_settings
         self.output_retries = output_retries
+        self.cache_prompt = cache_prompt
         # No validation here -- see coerce_usage_limits() docstring for why.
         self.usage_limits = usage_limits
         if on_approval_timeout not in ("fail", *LLMApprovalMixin.TIMEOUT_DEFAULTS):
@@ -382,15 +395,20 @@ class LLMOperator(CancellableAgentRunMixin, BaseOperator, LLMApprovalMixin, Usag
         """
         Build the agent for this operator's model call.
 
-        The only way any LLM operator builds its agent. Only ``model_settings`` and
-        ``output_retries`` reach it, so no function tool, toolset or capability is ever
-        registered; an agent with tools is what ``AgentOperator`` is for.
+        The only way any LLM operator builds its agent. Only ``model_settings``,
+        ``output_retries`` and ``cache_prompt`` reach it, so no function tool or toolset is
+        ever registered, and the only capability is ``PromptCaching``, which sets model
+        settings; an agent with tools is what ``AgentOperator`` is for.
         """
+        extra_kwargs: dict[str, Any] = {}
+        if self.cache_prompt:
+            extra_kwargs["capabilities"] = [PromptCaching()]
         return self.llm_hook.create_agent(
             output_type=output_type,
             instructions=instructions,
             model_settings=self.model_settings,
             retries=self.output_retries,
+            **extra_kwargs,
         )
 
     def build_agent(self) -> Agent[object, Any]:

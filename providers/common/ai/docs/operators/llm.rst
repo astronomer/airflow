@@ -74,10 +74,37 @@ model is asked again when its output fails validation against ``output_type``.
     :end-before: [END howto_operator_llm_model_settings]
 
 No tool runs in the task: ``LLMOperator`` accepts no function tools, toolsets or
-capabilities, so ``model_settings`` cannot register one. A provider-hosted tool that a
-provider's own setting turns on, such as ``openai_native_tools`` for OpenAI's web search,
+capabilities of its own, so ``model_settings`` cannot register one. A provider-hosted tool
+that a provider's own setting turns on, such as ``openai_native_tools`` for OpenAI's web search,
 runs on the provider's side. For a model that calls your tools, use
 :ref:`AgentOperator <howto/operator:agent>`.
+
+Prompt caching
+^^^^^^^^^^^^^^
+
+A mapped ``@task.llm`` sends the same ``system_prompt`` with every map index. Set
+``cache_prompt=True`` to ask the provider to cache it and the conversation so far, so later indexes read it back at a
+fraction of the input price. It is off by default: a task that sends a single request pays
+for the cache write and never reads it back.
+
+.. code-block:: python
+
+    @task.llm(
+        llm_conn_id="anthropic_default",
+        system_prompt=long_style_guide,
+        cache_prompt=True,
+    )
+    def summarize(report: str) -> str:
+        return f"Summarize: {report}"
+
+
+    summarize.expand(report=reports)
+
+It turns on caching for Anthropic models, and for Bedrock and OpenRouter models that support
+it; OpenAI and Gemini cache long prompts on their own. A provider's own cache settings in
+``model_settings`` (any ``anthropic_cache*``, ``bedrock_cache*`` or ``openrouter_cache*`` key)
+take precedence. The provider table and cost trade-offs are the ones in
+:ref:`AgentOperator prompt caching <howto/operator:agent>`; no tool or toolset is added.
 
 Moving from ``agent_params``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -302,6 +329,8 @@ Parameters
   ``temperature`` or ``max_tokens``. Supports Jinja templating.
 - ``output_retries``: How many times the model is asked again when its output fails
   validation. Default ``None`` (Pydantic AI's default).
+- ``cache_prompt``: Ask the provider to cache the system prompt and the conversation so
+  far. Default ``False``.
 - ``usage_limits``: Optional pydantic-ai ``UsageLimits`` enforced on the run, or a
   ``dict`` of the same fields (templated via Jinja, then coerced per field type).
   Fails the task when token / request / tool-call budgets are exceeded, or when a

@@ -46,6 +46,7 @@ from airflow.providers.common.ai.operators.llm_schema_compare import (
 from airflow.providers.common.ai.operators.llm_sql import LLMSQLQueryOperator
 from airflow.providers.common.ai.utils.file_analysis import FileAnalysisRequest
 from airflow.providers.common.ai.utils.logging import MODEL_NAME_XCOM_KEY
+from airflow.providers.common.ai.utils.prompt_cache import PromptCaching
 from airflow.providers.common.ai.utils.usage_budget import USAGE_BUDGET_KEY
 
 from tests_common.test_utils.compat import OperatorSerialization
@@ -175,6 +176,61 @@ class TestLLMOperator:
         with pytest.raises(UnexpectedModelBehavior):
             op.execute(context=MagicMock())
         assert len(calls) == 3
+
+    @pytest.mark.parametrize(
+        ("operator_cls", "operator_kwargs"),
+        [
+            pytest.param(LLMOperator, {}, id="llm"),
+            pytest.param(LLMBranchOperator, {}, id="llm_branch"),
+            pytest.param(LLMSQLQueryOperator, {}, id="llm_sql"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("cache_prompt", "expects_capability"),
+        [
+            pytest.param({}, False, id="default_off"),
+            pytest.param({"cache_prompt": False}, False, id="explicit_off"),
+            pytest.param({"cache_prompt": True}, True, id="on"),
+        ],
+    )
+    @patch("airflow.providers.common.ai.operators.llm.PydanticAIHook", autospec=True)
+    def test_cache_prompt_adds_only_the_prompt_caching_capability(
+        self, mock_hook_cls, cache_prompt, expects_capability, operator_cls, operator_kwargs
+    ):
+        op = operator_cls(task_id="test", prompt="p", llm_conn_id="my_llm", **operator_kwargs, **cache_prompt)
+        if operator_cls is LLMBranchOperator:
+            op.downstream_task_ids = {"a"}
+
+        op.build_agent()
+
+        kwargs = mock_hook_cls.get_hook.return_value.create_agent.call_args.kwargs
+        capabilities = kwargs.get("capabilities")
+        if expects_capability:
+            assert [type(c) for c in capabilities] == [PromptCaching]
+        else:
+            assert capabilities is None
+
+    @patch("airflow.providers.common.ai.operators.llm.PydanticAIHook", autospec=True)
+    def test_cache_prompt_settings_reach_the_model_request(self, mock_hook_cls):
+        seen = []
+
+        def respond(messages, info: AgentInfo):
+            seen.append(info.model_settings or {})
+            return ModelResponse(parts=[TextPart(content="ok")])
+
+        mock_hook_cls.get_hook.return_value.create_agent.side_effect = lambda **kw: Agent(
+            FunctionModel(respond), **kw
+        )
+        op = LLMOperator(task_id="test", prompt="p", llm_conn_id="my_llm", cache_prompt=True)
+
+        op.execute(context=_make_context(ti_id="ti-1"))
+
+        cache_settings = {k: v for k, v in seen[0].items() if k.startswith("anthropic_cache")}
+        assert cache_settings == {
+            "anthropic_cache_tool_definitions": True,
+            "anthropic_cache_instructions": True,
+            "anthropic_cache_messages": True,
+        }
 
     @pytest.mark.parametrize(
         "bad",
