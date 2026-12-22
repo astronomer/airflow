@@ -78,6 +78,9 @@ Agents & tools
 
    * - Guide
      - What it shows
+   * - :doc:`model_routing`
+     - A decision model picking which connection runs an agent
+       (`example_agent_model_routing.py <https://github.com/apache/airflow/blob/providers-common-ai/|version|/providers/common/ai/src/airflow/providers/common/ai/example_dags/example_agent_model_routing.py>`__).
    * - :doc:`operators/agent`
      - ``AgentOperator`` / ``@task.agent`` multi-turn tool use, durable execution, and pydantic-ai
        capabilities

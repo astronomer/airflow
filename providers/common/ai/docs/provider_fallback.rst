@@ -248,6 +248,9 @@ the request, not the chain. Repeat the drill whenever the topology changes.
 Scope
 -----
 
+To pick a connection for an agent by what the task asks, rather than by whether a vendor
+is up, see :doc:`model_routing`.
+
 ``fallback_conn_ids`` is supported only for the pydantic-ai hooks. Failover here is
 pydantic-ai's ``FallbackModel``, and the other frameworks do not share that construct:
 LangChain's nearest equivalent is ``Runnable.with_fallbacks()`` on the object the hook

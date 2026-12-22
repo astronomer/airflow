@@ -55,6 +55,7 @@ from airflow.providers.common.ai.utils.hitl_review import (
     XCOM_HUMAN_FEEDBACK_PREFIX,
     unwrap_review_text,
 )
+from airflow.providers.common.ai.utils.routing import MODEL_ROUTE_KEY
 from airflow.providers.common.ai.utils.usage_budget import USAGE_BUDGET_KEY, TaskStateStoreUsageBudget
 from airflow.providers.common.compat.sdk import DAG, AirflowOptionalProviderFeatureException, task
 from airflow.providers.standard.exceptions import HITLRejectException, HITLTimeoutError
@@ -64,6 +65,7 @@ from tests_common.test_utils.compat import OperatorSerialization
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_1_PLUS, AIRFLOW_V_3_3_PLUS
 from unit.common.ai.durable.capabilities import BuiltForRun, IdlessLedger
 from unit.common.ai.durable.memory_storage import MemoryStorage
+from unit.common.ai.routing_parts import RoutedConnections, picks, routing
 from unit.common.ai.tool_parts import is_tool_result
 
 pytestmark = pytest.mark.skipif(not AIRFLOW_V_3_1_PLUS, reason="HITL review needs Airflow 3.1+.")
@@ -990,3 +992,39 @@ class TestDurablePolling:
         assert result is None
         skip.assert_called_once()
         assert storage.entries == {}
+
+
+@parks
+class TestModelRouting:
+    """A review that parked runs every later round on the connection picked for the first."""
+
+    def _connections(self, writer: _Writer) -> RoutedConnections:
+        return RoutedConnections(decision_model=picks("simple", "complex"), cheap_model=writer)
+
+    def _operator(self, writer: _Writer) -> AgentOperator:
+        return _operator(writer, output_type=str, toolsets=[writer.toolset()], model_routing=routing())
+
+    def test_regeneration_after_a_pause_uses_the_stored_choice(self, park, ctx):
+        writer = _Writer()
+        connections = self._connections(writer)
+
+        with connections.patched():
+            first = park(lambda: self._operator(writer).execute(ctx))
+            park(
+                lambda: self._operator(writer).resume_hitl_review(
+                    ctx, **first.kwargs, event=_changes("Shorter")
+                )
+            )
+
+        assert _unwrap_pushed(ctx, f"{XCOM_AGENT_OUTPUT_PREFIX}2") == "summary 3 after ['Shorter']"
+        assert connections.requests == ["decision_model", "cheap_model", "cheap_model", "cheap_model"]
+
+    def test_approval_deletes_the_choice(self, park, ctx):
+        writer = _Writer()
+
+        with self._connections(writer).patched():
+            first = park(lambda: self._operator(writer).execute(ctx))
+            assert MODEL_ROUTE_KEY in ctx["task_state_store"].data
+            self._operator(writer).resume_hitl_review(ctx, **first.kwargs, event=APPROVE)
+
+        assert MODEL_ROUTE_KEY not in ctx["task_state_store"].data

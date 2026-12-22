@@ -207,6 +207,7 @@ Pages in this section
     Self-hosted models <self_hosted_models>
     Decision models <decision_models>
     Provider fallback <provider_fallback>
+    Model routing <model_routing>
     Connection reference <connections/pydantic_ai>
     Using the hook directly <hooks/pydantic_ai>
     LangChain models <hooks/langchain>
