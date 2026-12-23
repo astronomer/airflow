@@ -145,14 +145,14 @@ hidden ``.airflow-workspace-dir`` file and stays, as it would on local disk. The
 sees that file: it is not listed, and the backend refuses any path with a part of that name.
 
 - ``s3://`` needs ``apache-airflow-providers-amazon[s3fs]``, and ``gs://`` needs the Google
-  provider. Tested: local disk and an in-memory store with no directories of its own, which
-  stands in for S3. By design, other bucket stores whose fsspec backend infers directories
-  from key prefixes, such as ``s3://`` and ``gs://``, fit too; those are untested.
-  Azure (``abfs://container/path`` with a ``conn_id`` that supplies the account) is tested
-  only against the Azurite emulator. ADLS with a hierarchical namespace has real
-  directories, so it is not expected to work. sftp, ftp and hdfs are not supported: the
-  backend does not create their parent directories, and ``remove`` can leave empty
-  directories behind.
+  provider. Tested: local disk, an in-memory store with no directories of its own, and
+  ``s3://`` against the moto server (not against AWS itself). Azure
+  (``abfs://container/path`` with a ``conn_id`` that supplies the account) is tested only
+  against the Azurite emulator. By design, other bucket stores whose fsspec backend infers
+  directories from key prefixes, such as ``gs://``, fit too, but those are untested. ADLS
+  with a hierarchical namespace has real directories, so it is not expected to work. sftp,
+  ftp and hdfs are not supported: the backend does not create their parent directories, and
+  ``remove`` can leave empty directories behind.
 - Under a ``file://`` root, a symlink that leads outside the root is refused, and is not
   listed. The path must name an absolute directory below ``/``.
 - ``path`` and ``conn_id`` are not rendered as templates, because ``Memory`` is not a

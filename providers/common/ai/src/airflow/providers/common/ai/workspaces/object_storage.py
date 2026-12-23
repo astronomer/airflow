@@ -51,13 +51,14 @@ class ObjectStorageWorkspaceBackend:
     Airflow's :class:`~airflow.sdk.ObjectStoragePath`, with credentials from ``conn_id``.
     There is no shell: it cannot run commands.
 
-    Tested: local disk (``file://``) and an in-memory store with no directories of its own, which
-    stands in for S3. By design it also fits other bucket stores whose fsspec backend infers
-    directories from key prefixes, for example ``s3://`` and ``gs://``; those are untested. Azure
-    (``abfs://container/path`` with ``conn_id``, the account coming from the connection) is tested
-    only against the Azurite emulator. ADLS with a hierarchical namespace has real directories and
-    is not expected to work. sftp, ftp and hdfs are not supported: the backend does not create
-    their parent directories, and ``remove`` can leave empty directories behind.
+    Tested: local disk (``file://``), an in-memory store with no directories of its own, and
+    ``s3://`` against the moto server (not against AWS itself). Azure (``abfs://container/path``
+    with ``conn_id``, the account coming from the connection) is tested only against the Azurite
+    emulator. By design it also fits other bucket stores whose fsspec backend infers directories
+    from key prefixes, such as ``gs://``, but those are untested. ADLS with a hierarchical
+    namespace has real directories and is not expected to work. sftp, ftp and hdfs are not
+    supported: the backend does not create their parent directories, and ``remove`` can leave empty
+    directories behind.
 
     The workspace is a virtual directory, ``/workspace``, that maps to ``path``. Paths outside it
     are refused with ``ValueError``. Under a ``file://`` root, a symlink that leads outside the

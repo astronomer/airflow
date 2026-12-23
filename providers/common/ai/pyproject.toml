@@ -263,6 +263,10 @@ dev = [
     "openai-codex>=0.163.0",
     "mcp>=2.2.0",
     "uvicorn>=0.31.1",
+    # The workspace tests run against s3:// served by moto; s3fs provides that filesystem.
+    "apache-airflow-providers-amazon[s3fs]",
+    # s3fs goes through aiobotocore, so the tests need moto as a real HTTP server, not in-process mocks.
+    "moto[server]>=5.2.2",
 ]
 
 # To build docs:

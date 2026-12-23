@@ -17,9 +17,15 @@
 from __future__ import annotations
 
 import copy
+import json
 import pickle
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from unittest import mock
+from urllib.parse import urlsplit
 
 import pytest
 from fsspec.implementations.memory import MemoryFile, MemoryFileSystem
@@ -32,17 +38,24 @@ from pydantic_ai_harness.memory import FileMemoryStore, Memory
 
 from airflow.providers.common.ai.operators.agent import AgentOperator
 from airflow.providers.common.ai.workspaces import ObjectStorageWorkspaceBackend
+from airflow.providers.common.compat.sdk import ObjectStoragePath
 
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
+from unit.common.ai.workspaces.emulators import EmulatedService, build_s3_client, serve_s3
 
 if AIRFLOW_V_3_0_PLUS:
     from airflow.sdk.io.store import _STORE_CACHE, ObjectStore
 else:
     from airflow.io.store import _STORE_CACHE, ObjectStore  # type: ignore[no-redef]
 
+if TYPE_CHECKING:
+    from fsspec import AbstractFileSystem
+
 MARKER = ".airflow-workspace-dir"
 _REFUSED = "not an absolute path|is outside /workspace|is reserved|wildcard"
 NOTE = "The nightly export fails when the disk is full."
+# The object stores with a local server. Each name has a ``<name>_emulator`` fixture.
+EMULATED = ("s3",)
 
 
 class _FlatObjectStore(MemoryFileSystem):
@@ -221,6 +234,71 @@ def _build_flat_backend(fs, prefix: str = "memory") -> ObjectStorageWorkspaceBac
     return ObjectStorageWorkspaceBackend(f"memory://bucket-{fs.conn_id}/{prefix}", conn_id=fs.conn_id)
 
 
+@dataclass
+class StoreRoot:
+    """A directory in an object store, to build backends under and to inspect through ``fs``."""
+
+    url: str
+    conn_id: str
+    fs: AbstractFileSystem
+    base: str
+
+    @property
+    def scheme(self) -> str:
+        return urlsplit(self.url).scheme
+
+    @property
+    def cache_key(self) -> str:
+        """The key of this store's filesystem in ``_STORE_CACHE``."""
+        return f"{self.scheme}-{self.conn_id}"
+
+    def build_backend(self, prefix: str = "memory") -> ObjectStorageWorkspaceBackend:
+        return ObjectStorageWorkspaceBackend(f"{self.url}/{prefix}", conn_id=self.conn_id)
+
+
+@contextmanager
+def open_emulated_root(name: str, request, monkeypatch) -> Iterator[StoreRoot]:
+    """
+    Yield an unused root in the emulated store ``name``, reached through its own connection.
+
+    Call this from a sync fixture: building an S3 filesystem fails inside a running event loop.
+    """
+    service: EmulatedService = request.getfixturevalue(f"{name}_emulator")
+    conn_id = f"emulator_{uuid.uuid4().hex}"
+    monkeypatch.setenv(f"AIRFLOW_CONN_{conn_id.upper()}", json.dumps(service.connection))
+    url = f"{service.scheme}://{service.bucket}/{uuid.uuid4().hex}"
+    root = ObjectStoragePath(url, conn_id=conn_id)
+    # Without the connection, the default credentials would send the test to the real service.
+    assert service.read_endpoint(root.fs) == service.endpoint
+    store = StoreRoot(url, conn_id, root.fs, root.fs._strip_protocol(root.path).rstrip("/"))
+    try:
+        yield store
+    finally:
+        _STORE_CACHE.pop(store.cache_key, None)
+
+
+@pytest.fixture(scope="module")
+def s3_emulator():
+    with serve_s3() as service:
+        yield service
+
+
+@pytest.fixture(params=EMULATED)
+def emulated_store(request, monkeypatch):
+    with open_emulated_root(request.param, request, monkeypatch) as store:
+        yield store
+
+
+@pytest.fixture(params=["flat", *EMULATED])
+def object_store(request, monkeypatch):
+    if request.param == "flat":
+        fs = request.getfixturevalue("flat_fs")
+        yield StoreRoot(f"memory://bucket-{fs.conn_id}", fs.conn_id, fs, f"/bucket-{fs.conn_id}")
+    else:
+        with open_emulated_root(request.param, request, monkeypatch) as store:
+            yield store
+
+
 async def _run_operation(backend, operation, path):
     """Call one backend operation on ``path``; ``write_bytes`` also needs data."""
     if operation == "write_bytes":
@@ -247,6 +325,16 @@ class TestObjectStorageWorkspaceBackendFlatStoreConformance(WorkspaceBackendSuit
     @pytest.fixture
     def backend(self, flat_backend):
         return flat_backend
+
+    @pytest.fixture
+    def has_real_posix_shell(self):
+        return False
+
+
+class TestObjectStorageWorkspaceBackendEmulatorConformance(WorkspaceBackendSuite):
+    @pytest.fixture
+    def backend(self, emulated_store):
+        return emulated_store.build_backend()
 
     @pytest.fixture
     def has_real_posix_shell(self):
@@ -426,8 +514,8 @@ class TestLocalSymlinks:
 
 @pytest.mark.anyio
 class TestWorkingDirectoryRoot:
-    async def test_unwritten_root_is_an_empty_directory(self, flat_backend):
-        assert await flat_backend.list_dir("/workspace") == []
+    async def test_unwritten_root_is_an_empty_directory(self, object_store):
+        assert await object_store.build_backend().list_dir("/workspace") == []
 
     async def test_stat_of_the_root_is_a_directory(self, flat_backend):
         entry = await flat_backend.stat("/workspace")
@@ -438,20 +526,22 @@ class TestWorkingDirectoryRoot:
 
 @pytest.mark.anyio
 class TestMarker:
-    async def test_object_store_keeps_an_empty_directory_with_a_hidden_marker(self, flat_fs, flat_backend):
-        await flat_backend.make_dir("/workspace/topics")
+    async def test_object_store_keeps_an_empty_directory_with_a_hidden_marker(self, object_store):
+        backend = object_store.build_backend()
+        await backend.make_dir("/workspace/topics")
 
-        assert flat_fs.exists(f"/bucket-{flat_fs.conn_id}/memory/topics/{MARKER}")
-        assert (await flat_backend.stat("/workspace/topics")).is_dir
-        assert await flat_backend.list_dir("/workspace/topics") == []
-        assert [entry.name for entry in await flat_backend.list_dir("/workspace")] == ["topics"]
+        assert object_store.fs.exists(f"{object_store.base}/memory/topics/{MARKER}")
+        assert (await backend.stat("/workspace/topics")).is_dir
+        assert await backend.list_dir("/workspace/topics") == []
+        assert [entry.name for entry in await backend.list_dir("/workspace")] == ["topics"]
 
-    async def test_marker_is_gone_when_the_directory_is_removed(self, flat_fs, flat_backend):
-        await flat_backend.make_dir("/workspace/topics")
-        await flat_backend.remove("/workspace/topics")
+    async def test_marker_is_gone_when_the_directory_is_removed(self, object_store):
+        backend = object_store.build_backend()
+        await backend.make_dir("/workspace/topics")
+        await backend.remove("/workspace/topics")
 
-        assert not await flat_backend.exists("/workspace/topics")
-        assert flat_fs.find(f"/bucket-{flat_fs.conn_id}") == []
+        assert not await backend.exists("/workspace/topics")
+        assert object_store.fs.find(object_store.base) == []
 
     async def test_local_directory_needs_no_marker(self, tmp_path, local_backend):
         await local_backend.make_dir("/workspace/topics")
@@ -460,12 +550,16 @@ class TestMarker:
         assert list((tmp_path / "memory" / "topics").iterdir()) == []
 
 
-@pytest.fixture(params=["flat", "local"])
-def make_backend(request, flat_fs, tmp_path):
-    """Build a backend at a named prefix of a flat store or of a local directory."""
+@pytest.fixture(params=["flat", "local", *EMULATED])
+def make_backend(request, flat_fs, tmp_path, monkeypatch):
+    """Build a backend at a named prefix of an object store or of a local directory."""
     if request.param == "flat":
-        return lambda prefix="memory": _build_flat_backend(flat_fs, prefix)
-    return lambda prefix="memory": ObjectStorageWorkspaceBackend(f"file://{tmp_path}/{prefix}")
+        yield lambda prefix="memory": _build_flat_backend(flat_fs, prefix)
+    elif request.param == "local":
+        yield lambda prefix="memory": ObjectStorageWorkspaceBackend(f"file://{tmp_path}/{prefix}")
+    else:
+        with open_emulated_root(request.param, request, monkeypatch) as store:
+            yield store.build_backend
 
 
 @pytest.mark.anyio
@@ -493,17 +587,15 @@ class TestRemoveStaysInsideTheRoot:
         assert await other.exists("/workspace/d/f")
         assert await other.exists("/workspace/d2/f")
 
-    async def test_wildcard_in_a_flat_store_root_is_literal(self, flat_fs):
-        backend = ObjectStorageWorkspaceBackend(
-            f"memory://bucket-{flat_fs.conn_id}/data[1]", conn_id=flat_fs.conn_id
-        )
-        sibling = f"/bucket-{flat_fs.conn_id}/data1/d/x"
-        flat_fs.pipe_file(sibling, b"keep")
+    async def test_wildcard_in_an_object_store_root_is_literal(self, object_store):
+        backend = object_store.build_backend("data[1]")
+        sibling = f"{object_store.base}/data1/d/x"
+        object_store.fs.pipe_file(sibling, b"keep")
         await backend.write_bytes("/workspace/d/x", b"mine")
 
         await backend.remove("/workspace/d")
 
-        assert flat_fs.exists(sibling)
+        assert object_store.fs.exists(sibling)
         assert not await backend.exists("/workspace/d")
 
     async def test_wildcard_in_a_local_root_is_literal(self, tmp_path):
@@ -518,13 +610,14 @@ class TestRemoveStaysInsideTheRoot:
         assert sibling.exists()
         assert not (tmp_path / "data[1]" / "d").exists()
 
-    async def test_removing_a_directory_deletes_its_marker_and_files(self, flat_fs, flat_backend):
-        await flat_backend.make_dir("/workspace/d/empty")
-        await flat_backend.write_bytes("/workspace/d/f", b"x")
+    async def test_removing_a_directory_deletes_its_marker_and_files(self, object_store):
+        backend = object_store.build_backend()
+        await backend.make_dir("/workspace/d/empty")
+        await backend.write_bytes("/workspace/d/f", b"x")
 
-        await flat_backend.remove("/workspace/d")
+        await backend.remove("/workspace/d")
 
-        assert flat_fs.find(f"/bucket-{flat_fs.conn_id}") == []
+        assert object_store.fs.find(object_store.base) == []
 
 
 @pytest.mark.anyio
@@ -635,6 +728,50 @@ class TestNoBucketCreation:
 
         with pytest.raises(FileNotFoundError):
             await backend.make_dir("/workspace/a")
+
+    @pytest.mark.parametrize("operation", ["write_bytes", "make_dir"])
+    async def test_emulated_store_does_not_create_the_bucket(self, emulated_store, operation):
+        bucket = f"missing-{uuid.uuid4().hex}"
+        backend = ObjectStorageWorkspaceBackend(
+            f"{emulated_store.scheme}://{bucket}/p", conn_id=emulated_store.conn_id
+        )
+
+        with pytest.raises(FileNotFoundError):
+            await _run_operation(backend, operation, "/workspace/a/b")
+
+        assert not emulated_store.fs.exists(bucket)
+
+
+@pytest.mark.anyio
+class TestFirstOperation:
+    async def test_builds_the_filesystem_off_the_event_loop(self, emulated_store):
+        # The fixture has already built the filesystem; drop it so that the backend has to build one.
+        # Building it on the event loop fails only if the provider's get_fs calls asyncio.run, as S3's does.
+        _STORE_CACHE.pop(emulated_store.cache_key)
+        backend = emulated_store.build_backend()
+
+        await backend.write_bytes("/workspace/f", b"x")
+
+        assert await backend.read_bytes("/workspace/f") == b"x"
+
+
+@pytest.mark.anyio
+class TestConsoleFolderPlaceholder:
+    # S3 only: s3fs cannot write a key that ends in a slash, so the test uses boto3.
+    @pytest.mark.parametrize("emulated_store", ["s3"], indirect=True)
+    async def test_placeholder_is_not_an_entry_and_is_removed(self, s3_emulator, emulated_store):
+        client = build_s3_client(s3_emulator.endpoint)
+        folder = f"{emulated_store.base.removeprefix(s3_emulator.bucket + '/')}/memory/ext/"
+        client.put_object(Bucket=s3_emulator.bucket, Key=folder, Body=b"")
+        client.put_object(Bucket=s3_emulator.bucket, Key=f"{folder}a.txt", Body=b"a")
+        backend = emulated_store.build_backend()
+
+        assert [entry.name for entry in await backend.list_dir("/workspace/ext")] == ["a.txt"]
+        assert (await backend.stat("/workspace/ext")).is_dir
+
+        await backend.remove("/workspace/ext")
+
+        assert client.list_objects_v2(Bucket=s3_emulator.bucket, Prefix=folder)["KeyCount"] == 0
 
 
 @pytest.mark.anyio
