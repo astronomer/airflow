@@ -97,10 +97,13 @@ reaches (connections and toolsets alike), see :doc:`supported_services`.
        (:doc:`apache-airflow-providers-snowflake:connections/pydantic_ai_snowflake`)
      - ``pydanticai``: a fixed token such as a PAT in **Password** and the account in Extra
        (``account``), or ``SNOWFLAKE_ACCOUNT`` and ``SNOWFLAKE_TOKEN`` in the worker
-       environment with **Password** empty. The token is sent unchanged for the life of the hook,
+       environment with **Password** empty. Leave **Host** empty so the Cortex URL is built from
+       the account. A **Host** value replaces that URL as is and ``account`` is ignored, so set it
+       only to a full Cortex REST base URL ending in ``/api/v2/cortex/v1``, for example for private
+       connectivity. The token is sent unchanged for the life of the hook,
        so use ``pydanticai_snowflake`` for a token that must be refreshed (OAuth, key-pair
-       JWT). That type sources OAuth, PAT or key-pair credentials from an existing Snowflake
-       connection.
+       JWT, Workload Identity Federation). That type sources OAuth, PAT, key-pair or Workload
+       Identity Federation credentials from an existing Snowflake connection.
    * - xAI
      - ``xai:``
      - ``pydantic-ai-slim[xai]``
