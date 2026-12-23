@@ -151,7 +151,13 @@ For Dags not written in Python, such as YAML Dags, pass ``python_code`` instead 
 ``python_callable``. It runs as the body of a function whose arguments are the context and
 ``op_kwargs``, so ``return`` sets the result. Syntax errors are raised when the Dag is parsed, or
 for a mapped task when it runs. The source is not templated, so pass values in through ``op_kwargs``.
-``python_code`` works with ``PythonOperator``, ``BranchPythonOperator`` and ``ShortCircuitOperator``.
+``python_code`` works with ``PythonOperator``, ``BranchPythonOperator``, ``ShortCircuitOperator``,
+``PythonVirtualenvOperator``, ``ExternalPythonOperator`` and the branch variants of those two.
+The virtualenv and external Python operators send the subprocess only the ``op_kwargs`` and context
+names that appear in the source, and leave out context values their serializer can't handle. A
+context name the source assigns to is still sent, so a local variable such as ``params`` carries that
+value along. ``string_args`` are available as ``virtualenv_string_args``, as for a callable, and
+``yield`` is not supported.
 
 .. code-block:: yaml
 

@@ -31,7 +31,9 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import tokenize
 import types
+import unicodedata
 import warnings
 from abc import ABCMeta, abstractmethod
 from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
@@ -118,6 +120,16 @@ def _parse_version_info(text: str) -> tuple[int, int, int, str, int]:
         raise ValueError(msg) from None
 
 
+def _is_parameter_name(name: str) -> bool:
+    # The parser NFKC-normalizes identifiers, so a name it would rewrite can't be passed by keyword.
+    return (
+        name.isidentifier()
+        and not keyword.iskeyword(name)
+        and name != "__debug__"
+        and unicodedata.normalize("NFKC", name) == name
+    )
+
+
 def _compile_python_code(source: str, name: str) -> Callable[..., Any]:
     """Return a callable that runs *source* as the body of a function whose parameters are its keyword arguments."""
     source = textwrap.dedent(source)
@@ -133,7 +145,7 @@ def _compile_python_code(source: str, name: str) -> Callable[..., Any]:
         return types.FunctionType(code, {})
 
     def run(**names: Any) -> Any:
-        names = {k: v for k, v in names.items() if k.isidentifier() and not keyword.iskeyword(k)}
+        names = {k: v for k, v in names.items() if _is_parameter_name(k)}
         return build(names)(**names)
 
     def run_generator(**names: Any) -> Any:
@@ -579,7 +591,7 @@ class _BasePythonVirtualenvOperator(PythonOperator, metaclass=ABCMeta):
     def __init__(
         self,
         *,
-        python_callable: Callable,
+        python_callable: Callable | None = None,
         serializer: _SerializerTypeDef | None = None,
         op_args: Collection[Any] | None = None,
         op_kwargs: Mapping[str, Any] | None = None,
@@ -592,14 +604,12 @@ class _BasePythonVirtualenvOperator(PythonOperator, metaclass=ABCMeta):
         inherit_env: bool = True,
         **kwargs,
     ):
-        if (
+        if python_callable is not None and (
             not isinstance(python_callable, types.FunctionType)
             or isinstance(python_callable, types.LambdaType)
             and python_callable.__name__ == "<lambda>"
         ):
             raise ValueError(f"{type(self).__name__} only supports functions for python_callable arg")
-        if inspect.isgeneratorfunction(python_callable):
-            raise ValueError(f"{type(self).__name__} does not support using 'yield' in python_callable")
         super().__init__(
             python_callable=python_callable,
             op_args=op_args,
@@ -608,6 +618,10 @@ class _BasePythonVirtualenvOperator(PythonOperator, metaclass=ABCMeta):
             templates_exts=templates_exts,
             **kwargs,
         )
+        if inspect.isgeneratorfunction(self.python_callable):
+            raise ValueError(
+                f"{type(self).__name__} does not support using 'yield' in python_callable or python_code"
+            )
         self.string_args = string_args or []
 
         serializer = serializer or "pickle"
@@ -662,8 +676,19 @@ class _BasePythonVirtualenvOperator(PythonOperator, metaclass=ABCMeta):
         return None
 
     def get_python_source(self):
-        """Return the source of self.python_callable."""
-        return textwrap.dedent(inspect.getsource(self.python_callable))
+        """Return the source of self.python_callable, or of a ``python_code`` function taking ``op_kwargs``."""
+        if self.python_code is None:
+            return textwrap.dedent(inspect.getsource(self.python_callable))
+        source = textwrap.dedent(self.python_code)
+        # Lines that continue a multi-line string keep their indentation, so the string keeps its content.
+        in_string = {
+            row
+            for token in tokenize.generate_tokens(io.StringIO(source, newline=None).readline)
+            for row in range(token.start[0] + 1, token.end[0] + 1)
+        }
+        lines = io.StringIO(source, newline=None).readlines()
+        body = "".join(line if row in in_string else f"    {line}" for row, line in enumerate(lines, 1))
+        return f"def python_code({', '.join(self.op_kwargs)}):\n{body}"
 
     def _write_args(self, file: Path):
         def resolve_proxies(obj):
@@ -686,12 +711,7 @@ class _BasePythonVirtualenvOperator(PythonOperator, metaclass=ABCMeta):
             except Exception:
                 # Identify which specific kwarg(s) failed to serialize so the
                 # user gets a clear error instead of an opaque PicklingError.
-                bad_keys: list[str] = []
-                for key, value in resolved_kwargs.items():
-                    try:
-                        self.pickling_library.dumps(value)
-                    except Exception:
-                        bad_keys.append(key)
+                bad_keys = [key for key, value in resolved_kwargs.items() if not self._is_serializable(value)]
                 if bad_keys:
                     raise AirflowException(
                         f"Failed to serialize op_kwargs. The following keys contain objects that "
@@ -702,6 +722,18 @@ class _BasePythonVirtualenvOperator(PythonOperator, metaclass=ABCMeta):
                         f"(e.g. '{{{{ ti.task_id }}}}', '{{{{ ti.run_id }}}}')."
                     )
                 raise
+
+    def _is_serializable(self, value: Any) -> bool:
+        # A missing serializer module, or an error loading a lazy value, raises here rather than
+        # being taken for a value the serializer can't handle.
+        dumps = self.pickling_library.dumps
+        if isinstance(value, lazy_object_proxy.Proxy):
+            value = value.__wrapped__
+        try:
+            dumps(value)
+        except Exception:
+            return False
+        return True
 
     def _write_string_args(self, file: Path):
         file.write_text("\n".join(map(str, self.string_args)))
@@ -722,9 +754,6 @@ class _BasePythonVirtualenvOperator(PythonOperator, metaclass=ABCMeta):
     def _execute_python_callable_in_subprocess(self, python_path: Path):
         with TemporaryDirectory(prefix="venv-call") as tmp:
             tmp_dir = Path(tmp)
-            op_kwargs: dict[str, Any] = dict(self.op_kwargs)
-            if self.templates_dict:
-                op_kwargs["templates_dict"] = self.templates_dict
             input_path = tmp_dir / "script.in"
             output_path = tmp_dir / "script.out"
             string_args_path = tmp_dir / "string_args.txt"
@@ -737,10 +766,12 @@ class _BasePythonVirtualenvOperator(PythonOperator, metaclass=ABCMeta):
 
             jinja_context = {
                 "op_args": self.op_args,
-                "op_kwargs": op_kwargs,
+                "op_kwargs": self.op_kwargs,
                 "expect_airflow": self.expect_airflow,
                 "pickling_library": self.serializer,
-                "python_callable": self.python_callable.__name__,
+                "python_callable": "python_code"
+                if self.python_code is not None
+                else self.python_callable.__name__,
                 "python_callable_source": self.get_python_source(),
                 **self._get_additional_jinja_context(),
             }
@@ -804,6 +835,22 @@ class _BasePythonVirtualenvOperator(PythonOperator, metaclass=ABCMeta):
         return {}
 
     def determine_kwargs(self, context: Mapping[str, Any]) -> Mapping[str, Any]:
+        if self.python_code is not None:
+            used = {
+                n.id
+                for n in ast.walk(ast.parse(textwrap.dedent(self.python_code)))
+                if isinstance(n, ast.Name) and _is_parameter_name(n.id)
+            }
+            context = {k: v for k, v in context.items() if k in used}
+            # A context value the serializer can't handle, such as the Dag, is left out: the name is
+            # usually one of the source's own variables. An op_kwarg is always sent, so it fails loudly.
+            if dropped := [
+                k for k, v in context.items() if k not in self.op_kwargs and not self._is_serializable(v)
+            ]:
+                self.log.info(
+                    "Not sending context %s to python_code: %s can't serialize it", dropped, self.serializer
+                )
+                context = {k: v for k, v in context.items() if k not in dropped}
         keyword_params = KeywordParameters.determine(self.python_callable, self.op_args, context)
         if AIRFLOW_V_3_0_PLUS:
             return keyword_params.unpacking()
@@ -871,6 +918,9 @@ class PythonVirtualenvOperator(_BasePythonVirtualenvOperator):
 
     :param python_callable: A python function with no references to outside variables,
         defined with def, which will be run in a virtual environment.
+    :param python_code: Python source to run instead of a ``python_callable``, as for
+        :class:`PythonOperator`. It is sent the ``op_kwargs`` and context names it uses.
+        ``yield`` is not supported.
     :param requirements: Either a list of requirement strings, or a (templated)
         "requirements file" as specified by pip.
     :param python_version: The Python version to run the virtual environment with. Note that
@@ -887,8 +937,9 @@ class PythonVirtualenvOperator(_BasePythonVirtualenvOperator):
         See virtualenv documentation for more information.
     :param pip_install_options: a list of pip install options when installing requirements
         See 'pip install -h' for available options
-    :param op_args: A list of positional arguments to pass to python_callable.
-    :param op_kwargs: A dict of keyword arguments to pass to python_callable.
+    :param op_args: A list of positional arguments to pass to python_callable. Not supported with
+        ``python_code``.
+    :param op_kwargs: A dict of keyword arguments to pass to python_callable or python_code.
     :param string_args: Strings that are present in the global var virtualenv_string_args,
         available to python_callable at runtime as a list[str]. Note that args are split
         by newline.
@@ -930,7 +981,7 @@ class PythonVirtualenvOperator(_BasePythonVirtualenvOperator):
     def __init__(
         self,
         *,
-        python_callable: Callable,
+        python_callable: Callable | None = None,
         requirements: None | Iterable[str] | str = None,
         python_version: str | None = None,
         serializer: _SerializerTypeDef | None = None,
@@ -1281,6 +1332,9 @@ class ExternalPythonOperator(_BasePythonVirtualenvOperator):
         (so usually start with "/" or "X:/" depending on the filesystem/os used).
     :param python_callable: A python function with no references to outside variables,
         defined with def, which will be run in a virtual environment.
+    :param python_code: Python source to run instead of a ``python_callable``, as for
+        :class:`PythonOperator`. It is sent the ``op_kwargs`` and context names it uses.
+        ``yield`` is not supported.
     :param serializer: Which serializer use to serialize the args and result. It can be one of the following:
 
         - ``"pickle"``: (default) Use pickle for serialization. Included in the Python Standard Library.
@@ -1288,8 +1342,9 @@ class ExternalPythonOperator(_BasePythonVirtualenvOperator):
           this requires to include cloudpickle in your requirements.
         - ``"dill"``: Use dill for serialize more complex types,
           this requires to include dill in your requirements.
-    :param op_args: A list of positional arguments to pass to python_callable.
-    :param op_kwargs: A dict of keyword arguments to pass to python_callable.
+    :param op_args: A list of positional arguments to pass to python_callable. Not supported with
+        ``python_code``.
+    :param op_kwargs: A dict of keyword arguments to pass to python_callable or python_code.
     :param string_args: Strings that are present in the global var virtualenv_string_args,
         available to python_callable at runtime as a list[str]. Note that args are split
         by newline.
@@ -1319,7 +1374,7 @@ class ExternalPythonOperator(_BasePythonVirtualenvOperator):
         self,
         *,
         python: str,
-        python_callable: Callable,
+        python_callable: Callable | None = None,
         serializer: _SerializerTypeDef | None = None,
         op_args: Collection[Any] | None = None,
         op_kwargs: Mapping[str, Any] | None = None,

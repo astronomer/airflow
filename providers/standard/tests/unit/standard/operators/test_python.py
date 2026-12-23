@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING
 from unittest import mock
 from unittest.mock import MagicMock
 
+import lazy_object_proxy
 import pytest
 from slugify import slugify
 
@@ -1034,6 +1035,16 @@ class BaseTestPythonVirtualenvOperator(BasePythonTest):
         ):
             PythonVirtualenvOperator(python_callable=lambda x: 4, task_id=self.task_id)
 
+    def test_python_code_rejects_yield(self):
+        with pytest.raises(
+            ValueError, match="does not support using 'yield' in python_callable or python_code"
+        ):
+            self.opcls(task_id=self.task_id, python_code="yield 1", **self.default_kwargs())
+
+    def test_needs_python_callable_or_python_code(self):
+        with pytest.raises(AirflowException, match="or pass `python_code`"):
+            self.opcls(task_id=self.task_id, **self.default_kwargs())
+
     @pytest.mark.parametrize(
         "serializer",
         [
@@ -1304,6 +1315,10 @@ class TestPythonVirtualenvOperator(_VenvTestBase):
             if "venv_cache_path" not in kwargs:
                 kwargs["venv_cache_path"] = venv_cache_path
         return kwargs
+
+    def test_python_code(self):
+        ran = self.run_as_task(None, python_code="return total + 1", op_kwargs={"total": 1}, return_ti=True)
+        assert self._pull_xcom(ran) == 2
 
     @CLOUDPICKLE_MARKER
     def test_add_cloudpickle(self):
@@ -1985,6 +2000,42 @@ class _SubprocessBehaviourTests:
         with pytest.raises(CalledProcessError):
             self.run_as_task(f)
 
+    def test_python_code(self):
+        ran = self.run_as_task(
+            None,
+            python_code="""
+                text = \"\"\"a
+                b\"\"\"
+                dag = "mine"  # a local named like a context key that can't be pickled
+                total = total * 10
+                return [total, text, ds, dag, _kwargs, __debug__]
+            """,
+            op_kwargs={"total": 5, "_kwargs": 1, "not-a-name": None, "__debug__": False},
+            return_ti=True,
+        )
+        assert self._pull_xcom(ran) == [50, "a\nb", self.ds_templated, "mine", 1, True]
+
+    def test_python_code_with_lone_carriage_return(self):
+        ran = self.run_as_task(None, python_code="x = 1\rreturn x", return_ti=True)
+        assert self._pull_xcom(ran) == 1
+
+    def test_python_code_unserializable_op_kwarg_fails(self):
+        with pytest.raises(AirflowException, match="Failed to serialize op_kwargs"):
+            self.run_as_task(None, python_code="return dag", op_kwargs={"dag": lambda: 1})
+
+    def test_is_serializable_raises_loading_errors(self):
+        def fail():
+            raise RuntimeError("load failed")
+
+        task = self.opcls(task_id=self.task_id, python_code="return 1", **self.default_kwargs())
+        assert not task._is_serializable(lambda: 1)
+        with pytest.raises(RuntimeError, match="load failed"):
+            task._is_serializable(lazy_object_proxy.Proxy(fail))
+
+    def test_templates_dict_without_op_kwargs(self):
+        ran = self.run_as_task(None, python_code="return 1", templates_dict={"a": "b"}, return_ti=True)
+        assert self._pull_xcom(ran) == 1
+
     def test_fail_with_message(self):
         def f():
             raise RuntimeError("Custom error message")
@@ -2217,6 +2268,12 @@ class BaseTestBranchPythonVirtualenvOperator(BaseTestPythonVirtualenvOperator):
             AirflowException, match=r"Invalid tasks found: {\(False, 'bool'\)}.|'branch_task_ids'.*task.*"
         ):
             self.run_as_task(f)
+
+    def test_python_code_return_false(self):
+        with pytest.raises(
+            AirflowException, match=r"Invalid tasks found: {\(False, 'bool'\)}.|'branch_task_ids'.*task.*"
+        ):
+            self.run_as_task(None, python_code="return False")
 
     def test_with_no_caching(self):
         """
@@ -2760,7 +2817,14 @@ def test_python_code_reads_context_and_op_kwargs(run_task):
             ti.xcom_push(key="seen_task_id", value=task_instance.task_id)
             return [scale(v) for v in values]
         """,
-        op_kwargs={"values": [1.5, 2.25], "factor": 5, "not-a-name": None, "from": None},
+        op_kwargs={
+            "values": [1.5, 2.25],
+            "factor": 5,
+            "not-a-name": None,
+            "from": None,
+            "__debug__": None,
+            "\ufb01": None,
+        },
     )
 
     run_task(task)
