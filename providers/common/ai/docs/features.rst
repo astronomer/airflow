@@ -197,7 +197,8 @@ These configure ``@task.agent`` and ``AgentOperator``.
    * - :ref:`Prompt caching <agent-prompt-caching>`
      - Marks the repeated start of each request for caching on Anthropic, and on the
        Bedrock and OpenRouter models that support it, so later requests pay less for it;
-       OpenAI and Gemini cache on their own. On by default.
+       OpenAI and Gemini cache on their own. On by default for ``AgentOperator``;
+       :ref:`opt-in <howto/operator:llm_prompt_caching>` for ``LLMOperator``.
      - None
 
 Put a Human in the loop

@@ -46,6 +46,7 @@ from airflow.providers.common.ai.operators.llm_schema_compare import (
 from airflow.providers.common.ai.operators.llm_sql import LLMSQLQueryOperator
 from airflow.providers.common.ai.utils.file_analysis import FileAnalysisRequest
 from airflow.providers.common.ai.utils.logging import MODEL_NAME_XCOM_KEY
+from airflow.providers.common.ai.utils.prompt_cache import PromptCaching
 from airflow.providers.common.ai.utils.usage_budget import USAGE_BUDGET_KEY
 
 from tests_common.test_utils.compat import OperatorSerialization
@@ -716,6 +717,67 @@ class TestLLMOperatorBuildAgent:
         kwargs = mock_hook_cls.get_hook.return_value.create_agent.call_args.kwargs
         assert kwargs["output_type"] is SchemaCompareResult
         assert kwargs["instructions"] == op._build_system_prompt(schema_context)
+
+
+class TestLLMOperatorCachePrompt:
+    """``cache_prompt`` reaches the agent of ``LLMOperator`` and of every subclass."""
+
+    OPERATORS = [
+        pytest.param(LLMOperator, {}, id="llm"),
+        pytest.param(LLMBranchOperator, {}, id="branch"),
+        pytest.param(LLMSQLQueryOperator, {}, id="sql"),
+        pytest.param(LLMFileAnalysisOperator, {"file_path": "/tmp/data.csv"}, id="file-analysis"),
+        pytest.param(
+            LLMSchemaCompareOperator,
+            {"db_conn_ids": ["a", "b"], "table_names": ["t"]},
+            id="schema-compare",
+        ),
+    ]
+
+    @pytest.mark.parametrize(
+        ("cache_kwargs", "expected"),
+        [
+            pytest.param({}, {}, id="default"),
+            pytest.param({"cache_prompt": False}, {}, id="off"),
+            pytest.param({"cache_prompt": True}, {"capabilities": [PromptCaching()]}, id="on"),
+        ],
+    )
+    @pytest.mark.parametrize(("operator_class", "operator_kwargs"), OPERATORS)
+    @patch.object(LLMSchemaCompareOperator, "_build_schema_context", autospec=True, return_value="schema")
+    @patch("airflow.providers.common.ai.operators.llm.PydanticAIHook", autospec=True)
+    def test_cache_prompt_reaches_the_agent(
+        self, mock_hook_cls, mock_schema_context, operator_class, operator_kwargs, cache_kwargs, expected
+    ):
+        op = operator_class(task_id="t", prompt="p", llm_conn_id="my_llm", **operator_kwargs, **cache_kwargs)
+        op.downstream_task_ids = {"positive"}
+
+        op.build_agent()
+
+        kwargs = mock_hook_cls.get_hook.return_value.create_agent.call_args.kwargs
+        assert {key: value for key, value in kwargs.items() if key == "capabilities"} == expected
+
+    @pytest.mark.skipif(
+        not AIRFLOW_V_3_0_PLUS,
+        reason="Airflow 2's MappedOperator resolves expansions through the metadata database and a task session",
+    )
+    @patch("airflow.providers.common.ai.operators.llm.PydanticAIHook", autospec=True)
+    def test_mapped_task_keeps_cache_prompt(self, mock_hook_cls):
+        with DAG("d", schedule=None) as dag:
+            mapped = LLMOperator.partial(task_id="m", llm_conn_id="my_llm", cache_prompt=True).expand(
+                prompt=["a", "b"]
+            )
+        context: dict = {
+            "ti": MagicMock(spec=["map_index"], map_index=1),
+            "params": {},
+            "dag": dag,
+            "dag_run": MagicMock(spec=["conf"], conf={}),
+        }
+
+        mapped.render_template_fields(context, dag.get_template_env())
+        context["task"].build_agent()
+
+        kwargs = mock_hook_cls.get_hook.return_value.create_agent.call_args.kwargs
+        assert kwargs["capabilities"] == [PromptCaching()]
 
 
 class TestLLMOperatorUsageBudget:

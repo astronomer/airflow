@@ -31,6 +31,7 @@ from airflow.providers.common.ai.operators.llm_schema_compare import (
     LLMSchemaCompareOperator,
     SchemaCompareResult,
 )
+from airflow.providers.common.ai.utils.prompt_cache import PromptCaching
 from airflow.providers.common.compat.sdk import TaskDeferred
 
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_1_PLUS, AIRFLOW_V_3_3_PLUS
@@ -65,6 +66,20 @@ class TestLLMDecoratedOperator:
         mock_agent.run_sync.assert_called_once_with(
             "Summarize this text", usage=ANY, usage_limits=None, cancellation_token=ANY
         )
+
+    @patch("airflow.providers.common.ai.operators.llm.PydanticAIHook", autospec=True)
+    def test_cache_prompt_adds_prompt_caching(self, mock_hook_cls, make_mock_run_result):
+        mock_agent = MagicMock(spec=["run_sync"])
+        mock_agent.run_sync.return_value = make_mock_run_result("ok")
+        create_agent = mock_hook_cls.get_hook.return_value.create_agent
+        create_agent.return_value = mock_agent
+
+        op = _LLMDecoratedOperator(
+            task_id="test", python_callable=lambda: "p", llm_conn_id="my_llm", cache_prompt=True
+        )
+        op.execute(context={})
+
+        assert create_agent.call_args.kwargs["capabilities"] == [PromptCaching()]
 
     @patch("airflow.providers.common.ai.operators.llm.PydanticAIHook", autospec=True)
     def test_execute_forwards_fallback_conn_ids_to_hook(self, mock_hook_cls, make_mock_run_result):
