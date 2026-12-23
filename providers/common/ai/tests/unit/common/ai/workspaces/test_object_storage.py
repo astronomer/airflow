@@ -41,7 +41,7 @@ from airflow.providers.common.ai.workspaces import ObjectStorageWorkspaceBackend
 from airflow.providers.common.compat.sdk import ObjectStoragePath
 
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
-from unit.common.ai.workspaces.emulators import EmulatedService, build_s3_client, serve_s3
+from unit.common.ai.workspaces.emulators import EmulatedService, serve_gcs, serve_s3
 
 if AIRFLOW_V_3_0_PLUS:
     from airflow.sdk.io.store import _STORE_CACHE, ObjectStore
@@ -55,7 +55,7 @@ MARKER = ".airflow-workspace-dir"
 _REFUSED = "not an absolute path|is outside /workspace|is reserved|wildcard"
 NOTE = "The nightly export fails when the disk is full."
 # The object stores with a local server. Each name has a ``<name>_emulator`` fixture.
-EMULATED = ("s3",)
+EMULATED = ("s3", "gcs")
 
 
 class _FlatObjectStore(MemoryFileSystem):
@@ -81,7 +81,7 @@ class _BucketlessStore(_FlatObjectStore):
     """A flat store whose bucket does not exist: it must never be asked to create one."""
 
     def makedirs(self, path, exist_ok=False):
-        raise AssertionError("makedirs would create a bucket on s3fs or gcsfs")
+        raise AssertionError("makedirs would create a bucket on s3fs")
 
     def pipe_file(self, path, value, **kwargs):
         raise FileNotFoundError(path)
@@ -242,6 +242,8 @@ class StoreRoot:
     conn_id: str
     fs: AbstractFileSystem
     base: str
+    # The server behind an emulated store; None for the in-memory one.
+    service: EmulatedService | None = None
 
     @property
     def scheme(self) -> str:
@@ -266,11 +268,14 @@ def open_emulated_root(name: str, request, monkeypatch) -> Iterator[StoreRoot]:
     service: EmulatedService = request.getfixturevalue(f"{name}_emulator")
     conn_id = f"emulator_{uuid.uuid4().hex}"
     monkeypatch.setenv(f"AIRFLOW_CONN_{conn_id.upper()}", json.dumps(service.connection))
+    for target, value in service.overrides:
+        monkeypatch.setattr(target, value)
     url = f"{service.scheme}://{service.bucket}/{uuid.uuid4().hex}"
     root = ObjectStoragePath(url, conn_id=conn_id)
     # Without the connection, the default credentials would send the test to the real service.
+    assert type(root.fs) is service.fs_class
     assert service.read_endpoint(root.fs) == service.endpoint
-    store = StoreRoot(url, conn_id, root.fs, root.fs._strip_protocol(root.path).rstrip("/"))
+    store = StoreRoot(url, conn_id, root.fs, root.fs._strip_protocol(root.path).rstrip("/"), service)
     try:
         yield store
     finally:
@@ -280,6 +285,12 @@ def open_emulated_root(name: str, request, monkeypatch) -> Iterator[StoreRoot]:
 @pytest.fixture(scope="module")
 def s3_emulator():
     with serve_s3() as service:
+        yield service
+
+
+@pytest.fixture(scope="module")
+def gcs_emulator():
+    with serve_gcs() as service:
         yield service
 
 
@@ -744,9 +755,10 @@ class TestNoBucketCreation:
 
 @pytest.mark.anyio
 class TestFirstOperation:
+    # S3 only: building on the event loop fails only if the provider's get_fs calls asyncio.run.
+    @pytest.mark.parametrize("emulated_store", ["s3"], indirect=True)
     async def test_builds_the_filesystem_off_the_event_loop(self, emulated_store):
         # The fixture has already built the filesystem; drop it so that the backend has to build one.
-        # Building it on the event loop fails only if the provider's get_fs calls asyncio.run, as S3's does.
         _STORE_CACHE.pop(emulated_store.cache_key)
         backend = emulated_store.build_backend()
 
@@ -757,13 +769,12 @@ class TestFirstOperation:
 
 @pytest.mark.anyio
 class TestConsoleFolderPlaceholder:
-    # S3 only: s3fs cannot write a key that ends in a slash, so the test uses boto3.
-    @pytest.mark.parametrize("emulated_store", ["s3"], indirect=True)
-    async def test_placeholder_is_not_an_entry_and_is_removed(self, s3_emulator, emulated_store):
-        client = build_s3_client(s3_emulator.endpoint)
-        folder = f"{emulated_store.base.removeprefix(s3_emulator.bucket + '/')}/memory/ext/"
-        client.put_object(Bucket=s3_emulator.bucket, Key=folder, Body=b"")
-        client.put_object(Bucket=s3_emulator.bucket, Key=f"{folder}a.txt", Body=b"a")
+    async def test_placeholder_is_not_an_entry_and_is_removed(self, emulated_store):
+        # Written with the vendor's SDK: s3fs cannot write a key that ends in a slash.
+        service = emulated_store.service
+        folder = f"{emulated_store.base.removeprefix(service.bucket + '/')}/memory/ext/"
+        service.put_object(folder, b"")
+        service.put_object(f"{folder}a.txt", b"a")
         backend = emulated_store.build_backend()
 
         assert [entry.name for entry in await backend.list_dir("/workspace/ext")] == ["a.txt"]
@@ -771,7 +782,7 @@ class TestConsoleFolderPlaceholder:
 
         await backend.remove("/workspace/ext")
 
-        assert client.list_objects_v2(Bucket=s3_emulator.bucket, Prefix=folder)["KeyCount"] == 0
+        assert service.list_keys(folder) == []
 
 
 @pytest.mark.anyio

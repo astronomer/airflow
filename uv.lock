@@ -4941,6 +4941,7 @@ dev = [
     { name = "apache-airflow-providers-common-compat" },
     { name = "apache-airflow-providers-common-sql", extra = ["datafusion"] },
     { name = "apache-airflow-providers-git" },
+    { name = "apache-airflow-providers-google" },
     { name = "apache-airflow-providers-http" },
     { name = "apache-airflow-providers-modal" },
     { name = "apache-airflow-providers-standard" },
@@ -4966,6 +4967,7 @@ dev = [
     { name = "pydantic-ai-slim", extra = ["mcp"] },
     { name = "python-docx" },
     { name = "sqlglot" },
+    { name = "testcontainers" },
     { name = "uvicorn" },
 ]
 docs = [
@@ -5040,6 +5042,7 @@ dev = [
     { name = "apache-airflow-providers-common-sql", editable = "providers/common/sql" },
     { name = "apache-airflow-providers-common-sql", extras = ["datafusion"], editable = "providers/common/sql" },
     { name = "apache-airflow-providers-git", editable = "providers/git" },
+    { name = "apache-airflow-providers-google", editable = "providers/google" },
     { name = "apache-airflow-providers-http", editable = "providers/http" },
     { name = "apache-airflow-providers-modal", editable = "providers/modal" },
     { name = "apache-airflow-providers-standard", editable = "providers/standard" },
@@ -5065,6 +5068,7 @@ dev = [
     { name = "pydantic-ai-slim", extras = ["mcp"], specifier = ">=2.46.0" },
     { name = "python-docx", specifier = ">=1.1.2" },
     { name = "sqlglot", specifier = ">=30.0.0" },
+    { name = "testcontainers", specifier = ">=4.12.0" },
     { name = "uvicorn", specifier = ">=0.31.1" },
 ]
 docs = [{ name = "apache-airflow-devel-common", extras = ["docs"], editable = "devel-common" }]

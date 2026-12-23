@@ -598,7 +598,7 @@ def pull_testcontainers_images(shell_params: ShellParams, extra_pytest_args: tup
         not is_ci_environment()
         or shell_params.test_group != GroupOfTests.PROVIDERS
         or shell_params.collect_only
-        or shell_params.run_db_tests_only  # Mongo's container tests do not use the Airflow metadata DB.
+        or shell_params.run_db_tests_only  # The container tests do not use the Airflow metadata DB.
     ):
         return
     test_types = shell_params.parallel_test_types_list or (

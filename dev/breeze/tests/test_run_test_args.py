@@ -341,27 +341,52 @@ def mock_is_ci_environment():
     ("test_group", "test_types", "expected"),
     [
         # mongo provider in the selection -> its testcontainers images are pre-pulled
-        (GroupOfTests.PROVIDERS, ["Providers[mongo]"], True),
-        # a bare "Providers" selector runs every provider -> mongo included
-        (GroupOfTests.PROVIDERS, ["Providers"], True),
-        # mongo excluded by name -> nothing pulled
-        (GroupOfTests.PROVIDERS, ["Providers[mysql,neo4j]"], False),
-        (GroupOfTests.PROVIDERS, ["Providers[-mongo]"], False),
+        (GroupOfTests.PROVIDERS, ["Providers[mongo]"], ["mongo"]),
+        # a provider with a dot in its name, selected on its own
+        (GroupOfTests.PROVIDERS, ["Providers[common.ai]"], ["common.ai"]),
+        # a bare "Providers" selector runs every provider -> all of them included
+        (GroupOfTests.PROVIDERS, ["Providers"], ["mongo", "common.ai"]),
+        # no provider with images is selected -> nothing pulled
+        (GroupOfTests.PROVIDERS, ["Providers[mysql,neo4j]"], []),
+        # mongo excluded by name -> only the other providers' images
+        (GroupOfTests.PROVIDERS, ["Providers[-mongo]"], ["common.ai"]),
         # not the providers group -> nothing pulled
-        (GroupOfTests.CORE, ["Providers[mongo]"], False),
+        (GroupOfTests.CORE, ["Providers[mongo]"], []),
     ],
-    ids=["mongo-listed", "all-providers", "mongo-not-listed", "mongo-excluded", "core-group"],
+    ids=[
+        "mongo-listed",
+        "common-ai-listed",
+        "all-providers",
+        "mongo-not-listed",
+        "mongo-excluded",
+        "core-group",
+    ],
 )
 def test_pull_testcontainers_images_scoped_to_selected_providers(
-    mock_run_command, mock_is_ci_environment, mongo_image, test_group, test_types, expected
+    mock_run_command,
+    mock_is_ci_environment,
+    mongo_image,
+    common_ai_images,
+    test_group,
+    test_types,
+    expected,
 ):
     """In CI, a provider's testcontainers images are pulled only when that provider is in the run."""
-    mock_run_command.side_effect = [subprocess.CompletedProcess([], code) for code in (1, 0, 0)]
+    images_by_provider = {"mongo": [mongo_image], "common.ai": common_ai_images}
+    images = [image for provider in expected for image in images_by_provider[provider]]
+    mock_run_command.side_effect = [
+        subprocess.CompletedProcess([], code) for _ in images for code in (1, 0, 0)
+    ]
     pull_testcontainers_images(ShellParams(test_group=test_group, parallel_test_types_list=test_types))
-    inspect = ["docker", "image", "inspect", mongo_image]
-    assert [call.args[0] for call in mock_run_command.call_args_list] == (
-        [inspect, ["docker", "pull", mongo_image], inspect] if expected else []
-    )
+    assert [call.args[0] for call in mock_run_command.call_args_list] == [
+        command
+        for image in images
+        for command in (
+            ["docker", "image", "inspect", image],
+            ["docker", "pull", image],
+            ["docker", "image", "inspect", image],
+        )
+    ]
 
 
 def test_pull_testcontainers_images_noop_outside_ci(mock_run_command, mock_is_ci_environment):
@@ -428,8 +453,16 @@ def mongo_image():
     return image
 
 
+@pytest.fixture
+def common_ai_images():
+    path = "providers/common/ai/tests/unit/common/ai/workspaces/emulators.py"
+    images = re.findall(r'^\w+_IMAGE = "([^"]+)"', (AIRFLOW_ROOT_PATH / path).read_text(), re.MULTILINE)
+    assert images
+    return images
+
+
 def test_prepare_image_before_provider_xdist(
-    mongo_image, run_providers, mock_run_command, clock, monkeypatch
+    mongo_image, common_ai_images, run_providers, mock_run_command, clock, monkeypatch
 ):
     # A partial job configuration cannot supply a deadline. Keep the five-minute cap.
     monkeypatch.setenv("JOB_TIMEOUT_MINUTES", "15")
@@ -447,10 +480,11 @@ def test_prepare_image_before_provider_xdist(
     mock_run_command.side_effect = docker
     result = run_providers()
     assert result.exit_code == 2
-    down, probe, pull, verify, run, cleanup = commands
+    down, probe, pull, verify, *other_probes, run, cleanup = commands
     assert "down" in down
     assert probe == verify == ["docker", "image", "inspect", mongo_image]
     assert pull == ["docker", "pull", mongo_image]
+    assert other_probes == [["docker", "image", "inspect", image] for image in common_ai_images]
     assert {"run", "-n", "--skip-db-tests", "--no-db-cleanup", "providers/mongo/tests"} <= set(run)
     assert "rm" in cleanup
 
@@ -584,32 +618,35 @@ def test_provider_image_deadline(
 @pytest.mark.parametrize(
     ("selection", "args", "excluded", "ci", "prepare", "expected"),
     [
-        pytest.param("Providers[http,mongo]", (), [], True, True, {"http", "mongo"}, id="mixed"),
-        pytest.param("Providers[-http]", (), [], True, True, {"mongo"}, id="other-excluded"),
-        pytest.param("Providers[http]", (), [], True, False, {"http"}, id="http-only"),
-        pytest.param("Providers[-mongo]", (), [], True, False, {"http"}, id="no-mongo"),
+        pytest.param("Providers[http,mongo]", (), [], True, ["mongo"], {"http", "mongo"}, id="mixed"),
         pytest.param(
-            "Providers[http,mongo]", ("--skip-providers", "mongo"), [], True, False, {"http"}, id="skip-mongo"
+            "Providers[-http]", (), [], True, ["mongo", "common.ai"], {"mongo"}, id="other-excluded"
+        ),
+        pytest.param("Providers[http]", (), [], True, [], {"http"}, id="http-only"),
+        pytest.param("Providers[-mongo]", (), [], True, ["common.ai"], {"http"}, id="no-mongo"),
+        pytest.param(
+            "Providers[http,mongo]", ("--skip-providers", "mongo"), [], True, [], {"http"}, id="skip-mongo"
         ),
         pytest.param(
             "Providers[http,mongo]",
             ("--collect-only",),
             [],
             True,
-            False,
+            [],
             {"http", "mongo"},
             id="collect-only",
         ),
         pytest.param(
-            "Providers[mongo]", ("--ignore=providers/mongo/tests",), [], True, False, set(), id="ignore-mongo"
+            "Providers[mongo]", ("--ignore=providers/mongo/tests",), [], True, [], set(), id="ignore-mongo"
         ),
-        pytest.param("Providers[http,mongo]", (), ["mongo"], True, False, {"http"}, id="incompatible-mongo"),
-        pytest.param("Providers[mongo]", (), ["mongo"], True, False, set(), id="all-incompatible"),
-        pytest.param("Providers[http,mongo]", (), [], False, False, {"http", "mongo"}, id="local"),
+        pytest.param("Providers[http,mongo]", (), ["mongo"], True, [], {"http"}, id="incompatible-mongo"),
+        pytest.param("Providers[mongo]", (), ["mongo"], True, [], set(), id="all-incompatible"),
+        pytest.param("Providers[http,mongo]", (), [], False, [], {"http", "mongo"}, id="local"),
     ],
 )
 def test_provider_image_follows_generated_paths(
     mongo_image,
+    common_ai_images,
     run_providers,
     mock_run_command,
     mock_get_excluded_provider_folders,
@@ -627,9 +664,12 @@ def test_provider_image_follows_generated_paths(
     mock_run_command.return_value = subprocess.CompletedProcess([], 0)
     assert run_providers(selection, *args).exit_code == 0
     commands = [call.args[0] for call in mock_run_command.call_args_list]
-    assert [cmd for cmd in commands if cmd[1] != "compose"] == (
-        [["docker", "image", "inspect", mongo_image]] if prepare else []
-    )
+    images_by_provider = {"mongo": [mongo_image], "common.ai": common_ai_images}
+    assert [cmd for cmd in commands if cmd[1] != "compose"] == [
+        ["docker", "image", "inspect", image]
+        for provider in prepare
+        for image in images_by_provider[provider]
+    ]
     launches = [cmd for cmd in commands if "run" in cmd]
     if expected:
         (launch,) = launches

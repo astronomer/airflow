@@ -267,6 +267,10 @@ dev = [
     "apache-airflow-providers-amazon[s3fs]",
     # s3fs goes through aiobotocore, so the tests need moto as a real HTTP server, not in-process mocks.
     "moto[server]>=5.2.2",
+    # The google provider registers gs:// and brings gcsfs, which the workspace tests run against.
+    "apache-airflow-providers-google",
+    # GCS has no in-process emulator, so the tests start fake-gcs-server in a container.
+    "testcontainers>=4.12.0",
 ]
 
 # To build docs:
