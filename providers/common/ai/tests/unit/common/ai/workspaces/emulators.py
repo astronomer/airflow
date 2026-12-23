@@ -18,9 +18,12 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
+import secrets
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -28,10 +31,12 @@ from dataclasses import dataclass
 from operator import attrgetter
 from typing import TYPE_CHECKING
 
+import adlfs
 import boto3
 import gcsfs.core
 import google.cloud.storage as storage
 import s3fs
+from azure.storage.blob import BlobServiceClient
 from google.auth.credentials import AnonymousCredentials
 from moto.server import ThreadedMotoServer
 from testcontainers.core.config import testcontainers_config
@@ -42,6 +47,8 @@ if TYPE_CHECKING:
 
 # Breeze pre-pulls this image in CI: keep TESTCONTAINERS_IMAGES_BY_PROVIDER on the same tag.
 FAKE_GCS_IMAGE = "fsouza/fake-gcs-server:1.56.1"
+# Breeze pre-pulls this image in CI too, from the same list.
+AZURITE_IMAGE = "mcr.microsoft.com/azure-storage/azurite:3.38.0"
 
 # As in providers/mongo/tests/conftest.py: in CI, ryuk can reap a container that the tests still use.
 # Set on the config object: testcontainers 4.12 reads the environment variable only when imported.
@@ -59,8 +66,9 @@ class EmulatedService:
     connection: dict
     # Each fsspec backend keeps the server address in its own attribute.
     read_endpoint: Callable[[AbstractFileSystem], str]
-    # Write and list keys with the vendor's SDK, not through fsspec.
-    put_object: Callable[[str, bytes], object]
+    # Write and list keys with the vendor's SDK, not through fsspec. ``put_object(key, body)``; the
+    # Azurite one also takes ``metadata``.
+    put_object: Callable[..., object]
     list_keys: Callable[[str], list[str]]
     # Compared with ``type(...) is``: gcsfs's other class subclasses the core one.
     fs_class: type[AbstractFileSystem]
@@ -117,16 +125,20 @@ def serve_s3() -> Iterator[EmulatedService]:
         logger.setLevel(level)
 
 
-def _wait_until_ready(container: DockerContainer, endpoint: str, timeout: float = 30) -> None:
+def _wait_until_ready(
+    container: DockerContainer, url: str, timeout: float = 30, *, accept_error_status: bool = False
+) -> None:
     deadline = time.monotonic() + timeout
     while True:
         try:
-            with urllib.request.urlopen(f"{endpoint}/storage/v1/b", timeout=2):
+            with urllib.request.urlopen(url, timeout=2):
                 return
         except OSError as e:
+            if accept_error_status and isinstance(e, urllib.error.HTTPError):
+                return
             if time.monotonic() > deadline:
                 logs = b"".join(container.get_logs()).decode(errors="replace")
-                raise RuntimeError(f"{endpoint} did not answer in {timeout}s:\n{logs[-4000:]}") from e
+                raise RuntimeError(f"{url} did not answer in {timeout}s:\n{logs[-4000:]}") from e
             time.sleep(0.2)
 
 
@@ -139,7 +151,7 @@ def serve_gcs() -> Iterator[EmulatedService]:
     with container:
         # Ask for the address: inside Breeze the container is a sibling, not on localhost.
         endpoint = f"http://{container.get_container_host_ip()}:{container.get_exposed_port(4443)}"
-        _wait_until_ready(container, endpoint)
+        _wait_until_ready(container, f"{endpoint}/storage/v1/b")
         client = storage.Client(
             project="test", credentials=AnonymousCredentials(), client_options={"api_endpoint": endpoint}
         )
@@ -160,4 +172,41 @@ def serve_gcs() -> Iterator[EmulatedService]:
             # gcsfs makes GCSFileSystem its hierarchical-namespace class by default, which asks for the
             # bucket layout over an API this server does not have, and waits for it on each operation.
             overrides=(("gcsfs.GCSFileSystem", gcsfs.core.GCSFileSystem),),
+        )
+
+
+@contextmanager
+def serve_azurite() -> Iterator[EmulatedService]:
+    """Run Azurite's blob service in a container, with one empty blob container."""
+    account = "devstoreaccount1"
+    account_key = base64.b64encode(secrets.token_bytes(64)).decode()
+    container = (
+        DockerContainer(AZURITE_IMAGE)
+        # Without --disableProductStyleUrl, a request to a host name other than localhost, as inside
+        # Breeze, is refused as a bad request.
+        .with_command("azurite-blob --blobHost 0.0.0.0 --inMemoryPersistence --disableProductStyleUrl")
+        .with_env("AZURITE_ACCOUNTS", f"{account}:{account_key}")
+        .with_exposed_ports(10000)
+    )
+    with container:
+        endpoint = f"http://{container.get_container_host_ip()}:{container.get_exposed_port(10000)}/{account}"
+        # An unsigned request gets an error status, which still shows that the server is up.
+        _wait_until_ready(container, endpoint, accept_error_status=True)
+        connection_string = (
+            f"DefaultEndpointsProtocol=http;AccountName={account};AccountKey={account_key};"
+            f"BlobEndpoint={endpoint};"
+        )
+        client = BlobServiceClient.from_connection_string(connection_string)
+        blobs = client.create_container("workspace-tests")
+        yield EmulatedService(
+            "abfs",
+            blobs.container_name,
+            endpoint,
+            {"conn_type": "wasb", "extra": {"connection_string": connection_string}},
+            lambda fs: fs.service_client.url.rstrip("/"),
+            put_object=lambda key, body, metadata=None: blobs.upload_blob(
+                key, body, overwrite=True, metadata=metadata
+            ),
+            list_keys=lambda prefix: [blob.name for blob in blobs.list_blobs(name_starts_with=prefix)],
+            fs_class=adlfs.AzureBlobFileSystem,
         )

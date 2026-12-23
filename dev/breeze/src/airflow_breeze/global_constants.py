@@ -102,12 +102,15 @@ DEFAULT_BACKEND = ALLOWED_BACKENDS[0]
 # tests are actually in the run. Pre-pulling (in CI only, before the timed run) keeps the pull -- slow
 # on cold caches, notably the GitHub-hosted ARM canary -- out of the per-test setup timeout. Keep the
 # tags in sync with the provider tests that use them (currently MONGO_IMAGE in
-# providers/mongo/tests/conftest.py and FAKE_GCS_IMAGE in
+# providers/mongo/tests/conftest.py, and FAKE_GCS_IMAGE and AZURITE_IMAGE in
 # providers/common/ai/tests/unit/common/ai/workspaces/emulators.py). Ryuk is not listed, since CI
 # disables it.
 TESTCONTAINERS_IMAGES_BY_PROVIDER: dict[str, list[str]] = {
     "mongo": ["mongo:8.0"],
-    "common.ai": ["fsouza/fake-gcs-server:1.56.1"],
+    "common.ai": [
+        "fsouza/fake-gcs-server:1.56.1",
+        "mcr.microsoft.com/azure-storage/azurite:3.38.0",
+    ],
 }
 
 TESTABLE_CORE_INTEGRATIONS = ["kerberos", "otel", "redis"]

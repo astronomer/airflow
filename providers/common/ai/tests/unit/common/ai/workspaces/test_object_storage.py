@@ -41,7 +41,7 @@ from airflow.providers.common.ai.workspaces import ObjectStorageWorkspaceBackend
 from airflow.providers.common.compat.sdk import ObjectStoragePath
 
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
-from unit.common.ai.workspaces.emulators import EmulatedService, serve_gcs, serve_s3
+from unit.common.ai.workspaces.emulators import EmulatedService, serve_azurite, serve_gcs, serve_s3
 
 if AIRFLOW_V_3_0_PLUS:
     from airflow.sdk.io.store import _STORE_CACHE, ObjectStore
@@ -55,7 +55,7 @@ MARKER = ".airflow-workspace-dir"
 _REFUSED = "not an absolute path|is outside /workspace|is reserved|wildcard"
 NOTE = "The nightly export fails when the disk is full."
 # The object stores with a local server. Each name has a ``<name>_emulator`` fixture.
-EMULATED = ("s3", "gcs")
+EMULATED = ("s3", "gcs", "azurite")
 
 
 class _FlatObjectStore(MemoryFileSystem):
@@ -291,6 +291,12 @@ def s3_emulator():
 @pytest.fixture(scope="module")
 def gcs_emulator():
     with serve_gcs() as service:
+        yield service
+
+
+@pytest.fixture(scope="module")
+def azurite_emulator():
+    with serve_azurite() as service:
         yield service
 
 
@@ -767,22 +773,108 @@ class TestFirstOperation:
         assert await backend.read_bytes("/workspace/f") == b"x"
 
 
+def _write_objects(store: StoreRoot, *names: str) -> str:
+    """
+    Write objects under the workspace root of ``store`` and return the root's key prefix.
+
+    A name ending in ``/``, or an empty one for the root, is a zero-byte folder placeholder.
+    """
+    service = store.service
+    assert service is not None, "only an emulated store has a server to write to"
+    # Written with the vendor's SDK: s3fs cannot write a key that ends in a slash.
+    root = f"{store.base.removeprefix(service.bucket + '/')}/memory/"
+    for name in names:
+        service.put_object(f"{root}{name}", b"" if not name or name.endswith("/") else b"a")
+    return root
+
+
 @pytest.mark.anyio
 class TestConsoleFolderPlaceholder:
     async def test_placeholder_is_not_an_entry_and_is_removed(self, emulated_store):
-        # Written with the vendor's SDK: s3fs cannot write a key that ends in a slash.
-        service = emulated_store.service
-        folder = f"{emulated_store.base.removeprefix(service.bucket + '/')}/memory/ext/"
-        service.put_object(folder, b"")
-        service.put_object(f"{folder}a.txt", b"a")
+        root = _write_objects(emulated_store, "ext/", "ext/a.txt")
         backend = emulated_store.build_backend()
 
         assert [entry.name for entry in await backend.list_dir("/workspace/ext")] == ["a.txt"]
         assert (await backend.stat("/workspace/ext")).is_dir
+        assert await backend.read_bytes("/workspace/ext/a.txt") == b"a"
+        assert [entry.name for entry in await backend.list_dir("/workspace/ext")] == ["a.txt"]
 
         await backend.remove("/workspace/ext")
 
-        assert service.list_keys(folder) == []
+        assert emulated_store.service.list_keys(f"{root}ext/") == []
+
+    @pytest.mark.parametrize(
+        ("names", "removed"),
+        [
+            pytest.param(("ext/", "ext/a.txt"), "ext", id="folder-with-file"),
+            pytest.param(("extempty/",), "extempty", id="empty-folder"),
+            pytest.param(("extnest/keep.txt", "extnest/sub/"), "extnest", id="nested-placeholder"),
+        ],
+    )
+    async def test_folder_is_removed_without_listing_it_first(self, emulated_store, names, removed):
+        root = _write_objects(emulated_store, *names)
+
+        await emulated_store.build_backend().remove(f"/workspace/{removed}")
+
+        assert emulated_store.service.list_keys(f"{root}{removed}/") == []
+
+    async def test_placeholder_folder_lists_its_direct_children_with_their_types(self, emulated_store):
+        # ``a`` exists only through a deeper file, and ``ext2`` shares the prefix of ``ext``.
+        root = _write_objects(emulated_store, "ext/", "ext/keep.txt", "ext/sub/", "ext/a/b/c", "ext2/f")
+        emulated_store.service.put_object(f"{root}ext/zero", b"")
+        backend = emulated_store.build_backend()
+
+        entries = await backend.list_dir("/workspace/ext")
+
+        assert [(entry.name, entry.is_dir) for entry in entries] == [
+            ("a", True),
+            ("keep.txt", False),
+            ("sub", True),
+            ("zero", False),
+        ]
+        assert [entry.name for entry in await backend.list_dir("/workspace")] == ["ext", "ext2"]
+
+    async def test_empty_folder_is_listed_and_then_removed(self, emulated_store):
+        root = _write_objects(emulated_store, "extempty/")
+        backend = emulated_store.build_backend()
+
+        assert await backend.list_dir("/workspace/extempty") == []
+        assert (await backend.stat("/workspace/extempty")).is_dir
+
+        await backend.remove("/workspace/extempty")
+
+        assert emulated_store.service.list_keys(f"{root}extempty/") == []
+
+    async def test_object_at_the_workspace_root_path_lists_as_empty(self, emulated_store):
+        root = _write_objects(emulated_store)
+        emulated_store.service.put_object(root.removesuffix("/"), b"a")
+
+        assert await emulated_store.build_backend().list_dir("/workspace") == []
+
+    # Only adlfs reads this metadata, and then reports the object as a directory, not as a file.
+    @pytest.mark.parametrize("emulated_store", ["azurite"], indirect=True)
+    @pytest.mark.parametrize(
+        "stub",
+        [
+            pytest.param("dir/sub/", id="nested"),
+            pytest.param("dir/sub", id="nested-without-slash"),
+            pytest.param("dir", id="own-without-slash"),
+        ],
+    )
+    async def test_folder_stub_with_metadata_is_removed_with_its_directory(self, emulated_store, stub):
+        root = _write_objects(emulated_store, "dir/f")
+        emulated_store.service.put_object(f"{root}{stub}", b"", metadata={"hdi_isfolder": "true"})
+
+        await emulated_store.build_backend().remove("/workspace/dir")
+
+        assert emulated_store.service.list_keys(f"{root}dir") == []
+
+    async def test_placeholder_of_the_workspace_root_hides_nothing(self, emulated_store):
+        _write_objects(emulated_store, "", "a.txt")
+        backend = emulated_store.build_backend()
+
+        assert [entry.name for entry in await backend.list_dir("/workspace")] == ["a.txt"]
+        assert await backend.read_bytes("/workspace/a.txt") == b"a"
 
 
 @pytest.mark.anyio

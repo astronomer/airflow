@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import posixpath
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
@@ -56,11 +57,11 @@ class ObjectStorageWorkspaceBackend:
     fake-gcs-server emulator (not against Google Cloud itself). The ``gs://`` tests use gcsfs's
     core filesystem class, not the one with hierarchical-namespace support that recent gcsfs
     releases use by default. Azure (``abfs://container/path`` with ``conn_id``, the account
-    coming from the connection) is tested only against the Azurite emulator. By design it also
-    fits other bucket stores whose fsspec backend infers directories from key prefixes, but
-    those are untested. ADLS with a hierarchical namespace has real directories and is not
-    expected to work. sftp, ftp and hdfs are not supported: the backend does not create their
-    parent directories, and ``remove`` can leave empty directories behind.
+    coming from the connection) is tested against the Azurite emulator (not against Azure itself).
+    By design it also fits other bucket stores whose fsspec backend infers directories from key
+    prefixes, but those are untested. ADLS with a hierarchical namespace has real directories and
+    is not expected to work. sftp, ftp and hdfs are not supported: the backend does not create
+    their parent directories, and ``remove`` can leave empty directories behind.
 
     The workspace is a virtual directory, ``/workspace``, that maps to ``path``. Paths outside it
     are refused with ``ValueError``. Under a ``file://`` root, a symlink that leads outside the
@@ -70,6 +71,10 @@ class ObjectStorageWorkspaceBackend:
     ``.airflow-workspace-dir`` file in the new directory, and ``remove`` does the same in a
     directory it would otherwise make disappear, so that directories behave as on local disk.
     The backend lists that file in no directory and refuses any path with a part of that name.
+    A zero-byte object whose name ends in ``/``, which some tools create for a folder, is treated
+    as that directory and is removed with it. Under ``abfs://``, ``remove`` also deletes a folder object
+    marked with ``hdi_isfolder`` metadata, whether or not its name ends in ``/``. A file with the
+    same name as a folder object ending in ``/``, or as a directory, is not supported.
 
     Nothing is looked up when the object is built, so it can be created in a Dag file. The
     connection is used on the first operation, in the task. ``path`` and ``conn_id`` are not
@@ -207,6 +212,56 @@ class ObjectStorageWorkspaceBackend:
         )
 
     @staticmethod
+    def _is_adlfs(fs: AbstractFileSystem) -> bool:
+        protocols = {fs.protocol} if isinstance(fs.protocol, str) else set(fs.protocol)
+        return bool(protocols & _ADLFS_PROTOCOLS)
+
+    @staticmethod
+    def _list_past_placeholder(fs: AbstractFileSystem, fs_path: str) -> list[dict]:
+        """List an adlfs directory whose own placeholder hides its children from ``ls``."""
+        # adlfs cached that listing, and would answer later lookups of the children from it.
+        fs.invalidate_cache()
+        children = []
+        # All descendants: adlfs does not limit find() by maxdepth.
+        descendants = fs.find(fs_path, withdirs=True, detail=True)
+        # For a path that is itself an object, adlfs returns a list, even with detail=True.
+        if isinstance(descendants, list):
+            return []
+        for name, found in descendants.items():
+            child = name.rstrip("/")
+            # The marker is never listed, so do not ask for its type.
+            if posixpath.dirname(child) != fs_path or posixpath.basename(child) == _DIR_MARKER:
+                continue
+            # find() reports a directory that holds only its placeholder as an empty file.
+            is_empty_file = found["type"] == "file" and found.get("size") == 0
+            info = fs.info(child) if is_empty_file else found
+            children.append({**info, "name": child})
+        return children
+
+    @staticmethod
+    def _remove_adlfs_directory(fs: AbstractFileSystem, fs_path: str) -> None:
+        # adlfs lists a placeholder without its trailing slash, but deletes it only with the slash.
+        # fs.rm is no help: for a placeholder it deletes nothing and raises nothing.
+        # withdirs: a folder object marked with hdi_isfolder metadata counts as a directory.
+        found = fs.find(fs_path, withdirs=True, detail=True)
+        # A list means that fs_path is itself an object, which is deleted below.
+        types = {} if isinstance(found, list) else {key.rstrip("/"): i["type"] for key, i in found.items()}
+        # If adlfs ever returns the directory itself, do not handle it twice.
+        types.pop(fs_path, None)
+        # Children before their parent, and the directory itself last.
+        for key in [*sorted(types, reverse=True), fs_path]:
+            if types.get(key, "directory") == "file":
+                try:
+                    fs.rm_file(key)
+                except FileNotFoundError:
+                    fs.rm_file(f"{key}/")
+                continue
+            # A directory may have a folder object under either name, or none.
+            for name in (key, f"{key}/"):
+                with contextlib.suppress(FileNotFoundError):
+                    fs.rm_file(name)
+
+    @staticmethod
     def _pipe_file(fs: AbstractFileSystem, fs_path: str, data: bytes, base: str, path: str) -> None:
         """
         Upload ``data``.
@@ -224,9 +279,8 @@ class ObjectStorageWorkspaceBackend:
             # adlfs lets its own exception through for a missing container. Only there, and only
             # for a container confirmed missing, does it become FileNotFoundError; any other
             # error stays as it was.
-            protocols = {fs.protocol} if isinstance(fs.protocol, str) else set(fs.protocol)
             bucket = base.strip("/").split("/", 1)[0]
-            if not protocols & _ADLFS_PROTOCOLS:
+            if not ObjectStorageWorkspaceBackend._is_adlfs(fs):
                 raise
             try:
                 missing = not fs.exists(bucket)
@@ -287,6 +341,13 @@ class ObjectStorageWorkspaceBackend:
             if fs_path != base:
                 raise
             return []
+        # adlfs strips the trailing slash, so the directory's placeholder comes back as a file with
+        # the directory's own name (seen with adlfs 2026.5.0 and 2026.8.0).
+        if self._is_adlfs(fs) and any(
+            info["type"] == "file" and fs._strip_protocol(info["name"]).rstrip("/") == fs_path
+            for info in infos
+        ):
+            infos = self._list_past_placeholder(fs, fs_path)
         # Some stores list a directory's own placeholder object; skip it, the hidden marker, and a
         # symlink that leads outside the root.
         entries = [
@@ -325,6 +386,8 @@ class ObjectStorageWorkspaceBackend:
             if kind == "directory" and isinstance(fs, LocalFileSystem):
                 # LocalFileSystem.rm takes the path literally.
                 fs.rm(fs_path, recursive=True)
+            elif kind == "directory" and self._is_adlfs(fs):
+                self._remove_adlfs_directory(fs, fs_path)
             elif kind == "directory":
                 # fs.rm(recursive=True) expands wildcards in the path, which could delete keys
                 # outside the root, so list the keys under it and delete them one by one.

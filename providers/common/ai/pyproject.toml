@@ -271,6 +271,8 @@ dev = [
     "apache-airflow-providers-google",
     # GCS has no in-process emulator, so the tests start fake-gcs-server in a container.
     "testcontainers>=4.12.0",
+    # Registers abfs:// and brings adlfs and azure-storage-blob, which the workspace tests run against.
+    "apache-airflow-providers-microsoft-azure",
 ]
 
 # To build docs:

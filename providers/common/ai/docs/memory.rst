@@ -143,6 +143,10 @@ file that ``FileMemoryStore`` keeps its write records in. Object stores have no 
 directories, so a directory that was created empty, or whose last file was removed, holds a
 hidden ``.airflow-workspace-dir`` file and stays, as it would on local disk. The agent never
 sees that file: it is not listed, and the backend refuses any path with a part of that name.
+A zero-byte object whose name ends in ``/``, which some tools create for a folder, is treated
+as that directory and is removed with it. Under ``abfs://``, ``remove`` also deletes a folder object
+marked with ``hdi_isfolder`` metadata, whether or not its name ends in ``/``. A file with the
+same name as a folder object ending in ``/``, or as a directory, is not supported.
 
 - ``s3://`` needs ``apache-airflow-providers-amazon[s3fs]``, and ``gs://`` needs the Google
   provider. Tested: local disk, an in-memory store with no directories of its own,
@@ -150,11 +154,11 @@ sees that file: it is not listed, and the backend refuses any path with a part o
   fake-gcs-server emulator (not against Google Cloud itself). The ``gs://`` tests use gcsfs's
   core filesystem class, not the one with hierarchical-namespace support that recent gcsfs
   releases use by default. Azure (``abfs://container/path`` with a ``conn_id`` that supplies the
-  account) is tested only against the Azurite emulator. By design, other bucket stores whose fsspec
-  backend infers directories from key prefixes fit too, but those are untested. ADLS with a
-  hierarchical namespace has real directories, so it is not expected to work. sftp, ftp and
-  hdfs are not supported: the backend does not create their parent directories, and
-  ``remove`` can leave empty directories behind.
+  account) is tested against the Azurite emulator (not against Azure itself). By design, other
+  bucket stores whose fsspec backend infers directories from key prefixes fit too, but those are
+  untested. ADLS with a hierarchical namespace has real directories, so it is not expected to
+  work. sftp, ftp and hdfs are not supported: the backend does not create their parent
+  directories, and ``remove`` can leave empty directories behind.
 - Under a ``file://`` root, a symlink that leads outside the root is refused, and is not
   listed. The path must name an absolute directory below ``/``.
 - ``path`` and ``conn_id`` are not rendered as templates, because ``Memory`` is not a
