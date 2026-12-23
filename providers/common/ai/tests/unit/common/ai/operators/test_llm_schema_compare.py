@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from decimal import Decimal
 from unittest import mock
 from unittest.mock import MagicMock
@@ -28,6 +30,9 @@ from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import BinaryContent, ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.usage import UsageLimits
+from sqlalchemy import event, text
+from sqlalchemy.engine import Inspector
+from sqlalchemy.exc import NoSuchTableError, OperationalError
 
 from airflow.providers.common.ai.exceptions import ReviewedOutputValidationError
 from airflow.providers.common.ai.hooks.pydantic_ai import PydanticAIHook
@@ -37,9 +42,14 @@ from airflow.providers.common.ai.operators.llm_schema_compare import (
     SchemaMismatch,
 )
 from airflow.providers.common.ai.utils.usage_budget import USAGE_BUDGET_KEY
-from airflow.providers.common.compat.sdk import AirflowOptionalProviderFeatureException, TaskDeferred
+from airflow.providers.common.compat.sdk import (
+    AirflowOptionalProviderFeatureException,
+    Connection,
+    TaskDeferred,
+)
 from airflow.providers.common.sql.config import DataSourceConfig
 from airflow.providers.common.sql.datafusion.engine import DataFusionEngine
+from airflow.providers.common.sql.dialects.dialect import Dialect
 from airflow.providers.common.sql.hooks.sql import DbApiHook
 
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_1_PLUS, AIRFLOW_V_3_3_PLUS
@@ -642,6 +652,263 @@ class TestLLMSchemaCompareOperator:
 
         with pytest.raises(AirflowOptionalProviderFeatureException):
             op._introspect_schema_from_datafusion(ds)
+
+
+class _SqliteFileHook(DbApiHook):
+    """Hook on a SQLite file that counts the connections its engines and ``get_conn`` open."""
+
+    conn_name_attr = "sqlite_conn_id"
+
+    def __init__(self, path):
+        super().__init__(connection=Connection(conn_id="sqlite", conn_type="sqlite"))
+        self.path = path
+        self.pool_events: list[str] = []
+        self.get_conn_calls = 0
+
+    def get_uri(self) -> str:
+        return f"sqlite:///{self.path}"
+
+    def get_conn(self):
+        self.get_conn_calls += 1
+        return sqlite3.connect(self.path)
+
+    def get_sqlalchemy_engine(self, engine_kwargs=None):
+        engine = super().get_sqlalchemy_engine(engine_kwargs)
+        event.listen(engine, "connect", lambda *_: self.pool_events.append("connect"))
+        event.listen(engine, "close", lambda *_: self.pool_events.append("close"))
+        return engine
+
+
+class _AbortingSqliteHook(_SqliteFileHook):
+    """Rejects every statement between a failed one and the rollback, as PostgreSQL does."""
+
+    def get_sqlalchemy_engine(self, engine_kwargs=None):
+        engine = super().get_sqlalchemy_engine(engine_kwargs)
+        aborted = False
+
+        @event.listens_for(engine, "handle_error")
+        def abort(_):
+            nonlocal aborted
+            aborted = True
+
+        @event.listens_for(engine, "rollback")
+        def recover(_):
+            nonlocal aborted
+            aborted = False
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def reject(*_):
+            if aborted:
+                raise RuntimeError("current transaction is aborted")
+
+        return engine
+
+
+class _CustomSchemaHook(_SqliteFileHook):
+    """Reads columns without SQLAlchemy, which it cannot build an engine for."""
+
+    engine_requests = 0
+
+    def get_table_schema(self, table_name, schema=None):
+        return [{"name": f"{table_name}_id", "type": "long"}]
+
+    def get_sqlalchemy_engine(self, engine_kwargs=None):
+        self.engine_requests += 1
+        raise NotImplementedError("no SQLAlchemy support")
+
+
+class _SqlPrimaryKeyDialect(Dialect):
+    """Looks primary keys up with SQL through the hook, as the PostgreSQL dialect does."""
+
+    def get_primary_keys(self, table, schema=None):
+        return [
+            f"sql_{name}"
+            for (name,) in self.get_records("SELECT name FROM pragma_table_info(?) WHERE pk > 0", (table,))
+        ]
+
+
+_TABLES = ["customers", "orders", "items"]
+_BASIC_SECTIONS = {
+    "customers": "Columns: id INTEGER, email TEXT",
+    "orders": "Columns: id INTEGER, customer_id INTEGER, status VARCHAR(20)",
+    "items": "Columns: order_id INTEGER, line INTEGER",
+}
+_FULL_SECTIONS = {
+    "customers": _BASIC_SECTIONS["customers"] + "\nPrimary Key: id\nIndex UNIQUE: idx_email (email)",
+    "orders": _BASIC_SECTIONS["orders"]
+    + "\nPrimary Key: id\nForeign Key: (customer_id) -> customers(id)\nIndex: idx_status (status)",
+    "items": _BASIC_SECTIONS["items"]
+    + "\nPrimary Key: order_id, line\nForeign Key: (order_id) -> orders(id)",
+}
+
+
+def _expected_context(conn_id, sections):
+    return "\n\n".join(
+        f"Source: {conn_id} (sqlite)\nTable: {table}\n{section}" for table, section in sections.items()
+    )
+
+
+class TestLLMSchemaCompareOperatorSharedConnection:
+    @pytest.fixture
+    def db_path(self, tmp_path):
+        path = tmp_path / "source.db"
+        with closing(sqlite3.connect(path)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT);
+                CREATE UNIQUE INDEX idx_email ON customers (email);
+                CREATE TABLE orders (
+                    id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers (id), status VARCHAR(20)
+                );
+                CREATE INDEX idx_status ON orders (status);
+                CREATE TABLE items (
+                    order_id INTEGER REFERENCES orders (id), line INTEGER, PRIMARY KEY (order_id, line)
+                );
+                """
+            )
+        return path
+
+    @pytest.fixture
+    def build_context(self):
+        """Build the schema context with each connection ID resolving to the given hook."""
+
+        def build(hooks, **kwargs):
+            op = LLMSchemaCompareOperator(**_BASE_KWARGS, **kwargs)
+            with mock.patch(
+                "airflow.providers.common.ai.operators.llm_schema_compare.BaseHook", autospec=True
+            ) as base_hook:
+                base_hook.get_connection.side_effect = lambda conn_id: mock.Mock(
+                    spec=["get_hook"], get_hook=lambda: hooks[conn_id]
+                )
+                return op._build_schema_context()
+
+        return build
+
+    @pytest.mark.parametrize(
+        ("strategy", "sections"),
+        [pytest.param("basic", _BASIC_SECTIONS, id="basic"), pytest.param("full", _FULL_SECTIONS, id="full")],
+    )
+    def test_output(self, build_context, db_path, strategy, sections):
+        result = build_context(
+            {"db": _SqliteFileHook(db_path)},
+            db_conn_ids=["db"],
+            table_names=_TABLES,
+            context_strategy=strategy,
+        )
+
+        assert result == _expected_context("db", sections)
+
+    @pytest.mark.parametrize("strategy", ["basic", "full"])
+    def test_one_connection_per_source(self, build_context, db_path, strategy):
+        hooks = {conn_id: _SqliteFileHook(db_path) for conn_id in ("a", "b", "ds")}
+
+        result = build_context(
+            hooks,
+            db_conn_ids=["a", "b"],
+            table_names=_TABLES,
+            data_sources=[DataSourceConfig(conn_id="ds", table_name="orders")],
+            context_strategy=strategy,
+        )
+
+        sections = _BASIC_SECTIONS if strategy == "basic" else _FULL_SECTIONS
+        assert result == "\n\n".join(
+            [
+                _expected_context("a", sections),
+                _expected_context("b", sections),
+                _expected_context("ds", {"orders": sections["orders"]}),
+            ]
+        )
+        for hook in hooks.values():
+            assert hook.pool_events == ["connect", "close"]
+            assert hook.get_conn_calls == 0
+            assert "inspector" not in vars(hook)
+
+    @pytest.mark.parametrize("strategy", ["basic", "full"])
+    def test_connection_closed_when_reflection_raises(self, build_context, db_path, strategy):
+        hook = _SqliteFileHook(db_path)
+
+        with pytest.raises(NoSuchTableError):
+            build_context(
+                {"db": hook},
+                db_conn_ids=["db"],
+                table_names=["customers", "missing", "orders"],
+                context_strategy=strategy,
+            )
+
+        assert hook.pool_events == ["connect", "close"]
+        assert "inspector" not in vars(hook)
+
+    def test_inspector_cached_before_the_pass_is_restored(self, build_context, db_path):
+        hook = _SqliteFileHook(db_path)
+        inspector = hook.inspector
+
+        build_context({"db": hook}, db_conn_ids=["db"], table_names=_TABLES)
+
+        assert hook.inspector is inspector
+
+    def test_connection_failure_propagates(self, build_context, tmp_path):
+        hook = _SqliteFileHook(tmp_path / "missing_dir" / "source.db")
+
+        with pytest.raises(OperationalError, match="unable to open database file"):
+            build_context({"db": hook}, db_conn_ids=["db"], table_names=_TABLES)
+
+    @pytest.mark.parametrize("rollback_fails", [False, True])
+    def test_failed_reflection_does_not_affect_later_calls(self, build_context, db_path, rollback_fails):
+        hook = _AbortingSqliteHook(db_path)
+        get_foreign_keys = Inspector.get_foreign_keys
+        engines = []
+
+        def fail_for_customers(inspector, table_name, *args, **kwargs):
+            if table_name != "customers":
+                return get_foreign_keys(inspector, table_name, *args, **kwargs)
+            engines.append(inspector.engine)
+            if rollback_fails:
+                event.listen(
+                    inspector.engine,
+                    "rollback",
+                    mock.Mock(spec=[], side_effect=RuntimeError("connection lost")),
+                    once=True,
+                )
+            return inspector.bind.execute(text("SELECT * FROM no_such_table"))
+
+        with mock.patch.object(Inspector, "get_foreign_keys", autospec=True, side_effect=fail_for_customers):
+            result = build_context({"db": hook}, db_conn_ids=["db"], table_names=_TABLES)
+
+        # customers has no foreign key, so the failed call leaves its section unchanged.
+        assert len(engines) == 1
+        assert result == _expected_context("db", _FULL_SECTIONS)
+        assert hook.pool_events == ["connect", "close"] * (2 if rollback_fails else 1)
+
+    @pytest.mark.parametrize(
+        ("strategy", "engine_requests"),
+        # In "full", one request each for primary keys, foreign keys and indexes of every table.
+        [pytest.param("basic", 0, id="basic"), pytest.param("full", 6, id="full")],
+    )
+    def test_hook_overriding_get_table_schema(self, build_context, db_path, strategy, engine_requests):
+        hook = _CustomSchemaHook(db_path)
+
+        result = build_context(
+            {"db": hook}, db_conn_ids=["db"], table_names=["a", "b"], context_strategy=strategy
+        )
+
+        assert result == _expected_context("db", {"a": "Columns: a_id long", "b": "Columns: b_id long"})
+        assert hook.engine_requests == engine_requests
+
+    def test_dialect_overriding_get_primary_keys(self, build_context, db_path):
+        hook = _SqliteFileHook(db_path)
+        hook.dialect = _SqlPrimaryKeyDialect(hook)
+
+        result = build_context({"db": hook}, db_conn_ids=["db"], table_names=["customers", "orders"])
+
+        assert result == _expected_context(
+            "db",
+            {
+                table: _FULL_SECTIONS[table].replace("Primary Key: id", "Primary Key: sql_id")
+                for table in ("customers", "orders")
+            },
+        )
+        assert hook.pool_events == ["connect", "close"]
+        assert hook.get_conn_calls == 2
 
 
 @pytest.mark.skipif(

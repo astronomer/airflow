@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -210,6 +211,68 @@ class LLMSchemaCompareOperator(LLMOperator):
             self.log.debug("Connection %s does not resolve to a DbApiHook: %s", conn_id, exc, exc_info=True)
             return False
 
+    @staticmethod
+    @contextmanager
+    def _reflect_over_one_connection(hook: DbApiHook) -> Iterator[None]:
+        """
+        Point ``hook.inspector`` at a single open connection for the duration of the block.
+
+        The hook's own inspector connects again for every reflection call. ``get_table_schema`` and
+        the base dialect's ``get_primary_keys`` both read ``hook.inspector``, so replacing its cached
+        value covers them without bypassing the hook or its dialect. A dialect whose
+        ``get_primary_keys`` runs SQL through the hook still opens its own connection for that query.
+
+        Hooks overriding ``get_table_schema`` or ``inspector`` are left alone: they may not support
+        SQLAlchemy at all.
+        """
+        from airflow.providers.common.sql.hooks.sql import DbApiHook
+
+        hook_class = type(hook)
+        if (
+            getattr(hook_class, "get_table_schema", None) is not DbApiHook.get_table_schema
+            or getattr(hook_class, "inspector", None) is not DbApiHook.inspector
+        ):
+            yield
+            return
+
+        try:
+            from sqlalchemy import inspect
+            from sqlalchemy.pool import NullPool
+        except ImportError:
+            # Reading hook.inspector raises the error that names the missing extra.
+            yield
+            return
+
+        with hook.get_sqlalchemy_engine({"poolclass": NullPool}).connect() as connection:
+            attributes = hook.__dict__
+            previous = attributes.get("inspector")
+            attributes["inspector"] = inspect(connection)
+            try:
+                yield
+            finally:
+                if previous is None:
+                    attributes.pop("inspector", None)
+                else:
+                    attributes["inspector"] = previous
+
+    @staticmethod
+    def _reset_after_failed_reflection(hook: DbApiHook) -> None:
+        """
+        Roll back the shared connection, if there is one, so the next reflection call can use it.
+
+        PostgreSQL, for example, rejects every statement after a failed one until the rollback.
+        """
+        connection: Any = getattr(hook.__dict__.get("inspector"), "bind", None)
+        # An Engine, which the hook's own inspector is bound to, has no transaction to reset.
+        if not hasattr(connection, "get_transaction"):
+            return
+        try:
+            if transaction := connection.get_transaction():
+                transaction.rollback()
+        except Exception:
+            # The connection is unusable; SQLAlchemy opens a new one on the next call.
+            connection.invalidate()
+
     def _introspect_db_schema(self, hook: DbApiHook, table_name: str) -> str:
         """Introspect schema from a database connection via DbApiHook."""
         columns = hook.get_table_schema(table_name)
@@ -231,6 +294,7 @@ class LLMSchemaCompareOperator(LLMOperator):
                 )
             except Exception as ex:
                 self.log.warning("Could not retrieve PK for %r: %s", table_name, ex)
+                self._reset_after_failed_reflection(hook)
 
             try:
                 fks = hook.inspector.get_foreign_keys(table_name)
@@ -245,6 +309,7 @@ class LLMSchemaCompareOperator(LLMOperator):
                 )
             except Exception as ex:
                 self.log.warning("Could not retrieve FK for %r: %s", table_name, ex)
+                self._reset_after_failed_reflection(hook)
 
             try:
                 indexes = hook.inspector.get_indexes(table_name)
@@ -257,6 +322,7 @@ class LLMSchemaCompareOperator(LLMOperator):
                 self.log.warning("index introspection not implemented for dialect %s", hook.dialect_name)
             except Exception as ex:
                 self.log.warning("Could not retrieve index for %r: %s", table_name, ex)
+                self._reset_after_failed_reflection(hook)
 
             return "\n".join(parts)
 
@@ -270,7 +336,8 @@ class LLMSchemaCompareOperator(LLMOperator):
         if self._is_dbapi_connection(ds_config.conn_id):
             hook = self._get_db_hook(ds_config.conn_id)
             dialect_name = getattr(hook, "dialect_name", "unknown")
-            schema_text = self._introspect_db_schema(hook, ds_config.table_name)
+            with self._reflect_over_one_connection(hook):
+                schema_text = self._introspect_db_schema(hook, ds_config.table_name)
             return (
                 f"Source: {ds_config.conn_id} ({dialect_name})\nTable: {ds_config.table_name}\n{schema_text}"
             )
@@ -307,10 +374,11 @@ class LLMSchemaCompareOperator(LLMOperator):
         for conn_id in self.db_conn_ids:
             hook = self._get_db_hook(conn_id)
             dialect_name = getattr(hook, "dialect_name", "unknown")
-            for table in self.table_names:
-                schema_text = self._introspect_db_schema(hook, table)
-                if schema_text:
-                    sections.append(f"Source: {conn_id} ({dialect_name})\nTable: {table}\n{schema_text}")
+            with self._reflect_over_one_connection(hook):
+                for table in self.table_names:
+                    schema_text = self._introspect_db_schema(hook, table)
+                    if schema_text:
+                        sections.append(f"Source: {conn_id} ({dialect_name})\nTable: {table}\n{schema_text}")
 
         for ds_config in self.data_sources:
             sections.append(self._introspect_datasource_schema(ds_config))

@@ -46,6 +46,12 @@ Provide ``db_conn_ids`` pointing to two or more database connections and
     :start-after: [START howto_operator_llm_schema_compare_basic]
     :end-before: [END howto_operator_llm_schema_compare_basic]
 
+The tables of one ``db_conn_id`` are read over a single database connection, which is closed
+before the LLM is called. With ``context_strategy="full"``, databases whose dialect looks up
+primary keys with its own SQL, such as PostgreSQL and Microsoft SQL Server, open one more
+short-lived connection per table for that query. A hook that overrides ``get_table_schema()``
+or ``inspector`` manages its own connections.
+
 Basic context strategy
 ----------------------
 
