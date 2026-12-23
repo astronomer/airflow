@@ -36,6 +36,7 @@ from sqlalchemy import select
 from airflow.api_fastapi.app import create_app, purge_cached_app
 from airflow.api_fastapi.auth.managers.simple.user import SimpleAuthManagerUser
 from airflow.models.xcom import XComModel
+from airflow.providers.common.ai.get_provider_info import get_provider_info
 from airflow.providers.common.ai.plugins.hitl_review import (
     HITLReviewPlugin,
     _build_session_response,
@@ -79,6 +80,7 @@ from tests_common.test_utils.db import (
     clear_db_runs,
     clear_db_xcom,
 )
+from tests_common.test_utils.mock_plugins import mock_plugin_manager
 
 if TYPE_CHECKING:
     from airflow.api_fastapi.auth.managers.simple.simple_auth_manager import SimpleAuthManager
@@ -148,6 +150,13 @@ def _create_hitl_session(
     )
 
 
+def _build_app_with_hitl_plugin():
+    # Load only this plugin: whatever else the environment has can stop the app from starting, such as
+    # a Flask Blueprint among core's test plugins when Flask is installed without the FAB provider.
+    with mock_plugin_manager(plugins=[HITLReviewPlugin()]):
+        return create_app()
+
+
 @pytest.fixture
 def test_client():
     """Test client for HITL Review plugin endpoints. Use full paths like /hitl-review/sessions/find."""
@@ -164,7 +173,7 @@ def test_client():
         mock.patch("airflow.settings.LAZY_LOAD_PROVIDERS", False),
     ):
         purge_cached_app()
-        app = create_app()
+        app = _build_app_with_hitl_plugin()
         auth_manager: SimpleAuthManager = app.state.auth_manager
         time_very_before = datetime.datetime(2014, 1, 1, 0, 0, 0)
         time_after = datetime.datetime.now() + datetime.timedelta(days=1)
@@ -198,7 +207,7 @@ def unauthenticated_test_client():
         mock.patch("airflow.settings.LAZY_LOAD_PROVIDERS", False),
     ):
         purge_cached_app()
-        app = create_app()
+        app = _build_app_with_hitl_plugin()
         yield TestClient(app, base_url=BASE_URL)
 
 
@@ -218,7 +227,7 @@ def unauthorized_test_client():
         mock.patch("airflow.settings.LAZY_LOAD_PROVIDERS", False),
     ):
         purge_cached_app()
-        app = create_app()
+        app = _build_app_with_hitl_plugin()
         auth_manager: SimpleAuthManager = app.state.auth_manager
         token = auth_manager._get_token_signer().generate(
             auth_manager.serialize_user(SimpleAuthManagerUser(username="dummy", role=None))
@@ -1049,6 +1058,12 @@ class TestHealthEndpoint:
 class TestHITLReviewPlugin:
     def test_plugin_name(self):
         assert HITLReviewPlugin.name == "hitl_review"
+
+    def test_declared_in_provider_info(self):
+        assert {
+            "name": "hitl_review",
+            "plugin-class": "airflow.providers.common.ai.plugins.hitl_review.HITLReviewPlugin",
+        } in get_provider_info()["plugins"]
 
     def test_fastapi_apps_registered(self):
         assert len(HITLReviewPlugin.fastapi_apps) == 1
