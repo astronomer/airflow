@@ -90,6 +90,34 @@ their ``@task.llm*`` decorators. Passing it fails when the Dag is parsed. Move e
 - ``tools``, ``toolsets``, ``capabilities`` or ``spec_file`` in ``agent_params``: use
   ``AgentOperator`` or ``@task.agent``, which keep ``agent_params``.
 
+.. _howto/operator:llm_prompt_caching:
+
+Prompt caching
+--------------
+
+Set ``cache_prompt=True`` to ask the provider to cache the system prompt and the messages
+sent. It works on ``LLMOperator``, the operators built on it and their ``@task.llm*``
+decorators (not ``@task.llm_batch``), and is off by default.
+
+A call here is usually a single request, so caching pays off only when another request reads
+the entry within the cache lifetime: a later map index, a retry, or another task with the
+same system prompt. Otherwise, on Anthropic, you pay more for the cache write and get
+nothing back. Turn it on for a mapped task with a long system prompt:
+
+.. code-block:: python
+
+    LLMOperator.partial(
+        task_id="classify_tickets",
+        llm_conn_id="anthropic_default",
+        system_prompt=long_style_guide,
+        cache_prompt=True,
+    ).expand(prompt=tickets)
+
+:ref:`Prompt caching <agent-prompt-caching>` in the ``AgentOperator`` docs lists what is
+turned on for each provider, the prices, and the other cases where caching costs more than
+it saves. To choose what is cached or for how long, set the provider's own cache settings
+in ``model_settings``.
+
 .. _howto/operator:llm_usage_limits:
 
 Usage limits
@@ -302,6 +330,8 @@ Parameters
   ``temperature`` or ``max_tokens``. Supports Jinja templating.
 - ``output_retries``: How many times the model is asked again when its output fails
   validation. Default ``None`` (Pydantic AI's default).
+- ``cache_prompt``: Ask the provider to cache the repeated start of the request. Default
+  ``False``. See :ref:`howto/operator:llm_prompt_caching`.
 - ``usage_limits``: Optional pydantic-ai ``UsageLimits`` enforced on the run, or a
   ``dict`` of the same fields (templated via Jinja, then coerced per field type).
   Fails the task when token / request / tool-call budgets are exceeded, or when a

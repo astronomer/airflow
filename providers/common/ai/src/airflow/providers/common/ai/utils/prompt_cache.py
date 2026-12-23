@@ -123,12 +123,12 @@ class PromptCaching(AbstractCapability[Any]):
     """
     Ask the model's provider to cache the repeated prefix of each request.
 
-    Backs ``AgentOperator(cache_prompt=True)``. A provider-agnostic setting does not exist in
-    pydantic-ai, so this turns on each provider's own: Anthropic models (direct, Bedrock,
-    Vertex), and Bedrock Converse and OpenRouter models that support caching, are marked;
-    OpenAI and Gemini already cache automatically. Settings the agent or its model already
-    carry for a provider win over these, and a ``CachePoint`` in the prompt or history turns
-    them all off.
+    Backs ``cache_prompt=True`` on ``AgentOperator`` and ``LLMOperator``. A
+    provider-agnostic setting does not exist in pydantic-ai, so this turns on each
+    provider's own: Anthropic models (direct, Bedrock, Vertex), and Bedrock Converse and
+    OpenRouter models that support caching, are marked; OpenAI and Gemini already cache
+    automatically. Settings the agent or its model already carry for a provider win over
+    these, and a ``CachePoint`` in the prompt or history turns them all off.
     """
 
     _: KW_ONLY
