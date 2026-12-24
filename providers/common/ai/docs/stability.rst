@@ -235,22 +235,26 @@ Everything this provider ships that is not in the table above is experimental.
    * - :class:`~airflow.providers.common.ai.workspaces.object_storage.ObjectStorageWorkspaceBackend`
        (:doc:`memory`)
      - It is built on pydantic-ai-harness's ``FileMemoryStore`` and pydantic-ai's workspace
-       protocol; the harness is before its 1.0 release.
+       protocol; the ``memory`` extra still allows harness releases before 1.0, whose API can
+       change between minor releases.
    * - :class:`~airflow.providers.common.ai.workspaces.git.GitWorkspaceBackend`
        (:doc:`memory`)
      - It is built on pydantic-ai-harness's ``FileMemoryStore`` and pydantic-ai's workspace
-       protocol, and on the Git provider's connection; the harness is before its 1.0 release.
+       protocol, and on the Git provider's connection; the ``memory-git`` extra still allows
+       harness releases before 1.0, whose API can change between minor releases.
    * - Code mode (:doc:`code_mode`) and the ``shields`` extra (used in
        :doc:`capabilities`)
-     - Thin integrations of ``pydantic-ai-harness`` and ``pydantic-ai-shields``, which are
-       before their 1.0 releases.
+     - Thin integrations of ``pydantic-ai-harness`` and ``pydantic-ai-shields``. The
+       ``code-mode`` extra still allows harness releases before 1.0, whose API can change between
+       minor releases, and ``pydantic-ai-shields`` is before its 1.0 release.
    * - The Agent Skills toolset (:doc:`toolsets/skills`)
      - It is deprecated, and built on ``pydantic-ai-skills``, a community package, which dropped the
        class it wraps in 2.0, so it stays on 1.x. It will be removed in a later release, and
        ``pydantic-ai-skills`` then leaves the ``skills`` extra. ``AgentSkills`` is its replacement.
    * - :class:`~airflow.providers.common.ai.skills.AgentSkills` (:doc:`toolsets/skills`)
-     - It builds on ``pydantic-ai-harness``'s ``Skills``, which is before its 1.0 release. Running
-       the scripts in a sandbox is not available yet.
+     - It builds on ``pydantic-ai-harness``'s ``Skills``, and the ``skills`` extra still allows
+       harness releases before 1.0, whose API can change between minor releases. Running the
+       scripts in a sandbox is not available yet.
    * - :class:`~airflow.providers.common.ai.toolsets.sandbox.SandboxToolset` and its
        backends (:doc:`sandbox/index`)
      - Durable execution cannot be used with it yet (``durable=True`` raises, and the

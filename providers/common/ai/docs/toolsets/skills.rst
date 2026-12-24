@@ -369,8 +369,8 @@ Trust model
 Version requirements
 ~~~~~~~~~~~~~~~~~~~~
 
-``pydantic-ai-harness`` is before its 1.0 release, and each release pins ``pydantic-ai-slim`` to the
-exact same version, so installing the ``skills`` extra decides which ``pydantic-ai-slim`` you get.
+Each ``pydantic-ai-harness`` release from 0.69.0 on pins ``pydantic-ai-slim`` to one exact
+version, so installing the ``skills`` extra decides which ``pydantic-ai-slim`` you get.
 ``AgentSkills`` needs ``pydantic-ai-harness>=0.69.0``, and reads skills through harness's
 ``LocalWorkspaceBackend``, which works on POSIX systems only.
 

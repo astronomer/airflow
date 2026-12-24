@@ -138,5 +138,5 @@ parsed. Keep code mode agents in their own Dag file if the rest of the file does
 
 .. note::
 
-    pydantic-ai-harness is pre-1.0. The ``code-mode`` extra is opt-in so its dependency churn
-    never affects the base provider install.
+    The ``code-mode`` extra is opt-in so the dependency churn of pydantic-ai-harness never
+    affects the base provider install.

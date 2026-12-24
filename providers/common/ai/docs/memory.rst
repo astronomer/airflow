@@ -48,13 +48,15 @@ Install the ``memory`` extra:
     pip install "apache-airflow-providers-common-ai[memory]"
 
 ``Memory``, ``SqliteMemoryStore`` and ``PostgresMemoryStore`` are in ``pydantic-ai-harness``
-0.24.0 and later. The file and in-memory stores are there too, as ``FileStore`` and
+0.24.0 and later. Before 0.69.0 the file and in-memory stores are named ``FileStore`` and
 ``InMemoryStore``, and ``FileStore`` accepts ``workspace=`` from 0.68.0. Their names on this
-page, ``FileMemoryStore`` and ``InMemoryMemoryStore``, need 0.69.0, the extra's lower bound,
-which keeps the old names as deprecated aliases. ``FileMemoryStore(..., workspace=...)`` is
-what :ref:`keeps memory in object storage <howto/memory:object-storage>`.
+page, ``FileMemoryStore`` and ``InMemoryMemoryStore``, need 0.69.0, the extra's lower bound.
+The 0.x releases from 0.69.0 keep the old names as deprecated aliases, and 1.0 removes them.
+``FileMemoryStore(..., workspace=...)`` is what
+:ref:`keeps memory in object storage <howto/memory:object-storage>`.
 
-``pydantic-ai-harness`` is pre-1.0, and its API can change between minor releases.
+Before 1.0, the API of ``pydantic-ai-harness`` can change between minor releases. From 1.0 it
+follows semantic versioning: a public name is deprecated before a major release removes it.
 
 To :ref:`keep memory in a Git repository <howto/memory:git>`, install the ``memory-git``
 extra instead. It adds the Git provider, which needs Airflow 3.0 or newer, and the worker

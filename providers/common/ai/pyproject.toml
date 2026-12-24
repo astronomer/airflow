@@ -129,17 +129,18 @@ dependencies = [
 # Code mode: collapse tool calls into a single `run_code` tool that the model
 # drives by writing Python, executed in the Monty sandbox (pydantic-monty).
 # Provides the CodeMode capability for AgentOperator(capabilities=[CodeMode()]).
-# pydantic-ai-harness is pre-1.0; an opt-in extra so its churn never breaks the
-# base provider install.
+# An opt-in extra so pydantic-ai-harness's churn never breaks the base provider install. The floor
+# still allows harness releases before 1.0.
 # 0.35.0 is the first release that caps pydantic-monty below 1.0; earlier releases also
 # accept monty 1.x, which they cannot run code with.
 "code-mode" = ["pydantic-ai-harness[codemode]>=0.35.0"]
 # Agent memory: the Memory capability and its stores, for AgentOperator(capabilities=[Memory(...)]).
 # 0.69.0 is the first release with the FileMemoryStore and InMemoryMemoryStore names that the docs and
-# example use. 0.68.0 already takes `workspace=`, under the FileStore name, which 0.69.0 keeps as a
-# deprecated alias, as it does InMemoryStore; SqliteMemoryStore and PostgresMemoryStore kept their
-# names. pydantic-ai-harness 0.69.0 pins pydantic-ai-slim==2.69.0, which is this provider's slim floor.
-# It is pre-1.0, so it stays an opt-in extra.
+# example use. 0.68.0 already takes `workspace=`, under the FileStore name. The 0.x releases from 0.69.0
+# keep FileStore and InMemoryStore as deprecated aliases, and 1.0 removes them; SqliteMemoryStore and
+# PostgresMemoryStore kept their names. pydantic-ai-harness 0.69.0 pins pydantic-ai-slim==2.69.0, which
+# is this provider's slim floor. Each release from there pins the slim version exactly, so it stays an
+# opt-in extra.
 "memory" = ["pydantic-ai-harness>=0.69.0"]
 # Agent memory kept in a Git repository, for GitWorkspaceBackend. It adds the git provider, which brings
 # GitHook and GitPython. 1.0.0 is the first release of the provider that hands a token to git
