@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Any
 
 from airflow.providers.common.ai.tools import AirflowTool, ToolCallError, _collect_tools
 from airflow.providers.common.ai.tools._from_toolset import bound_detail, close_stream, tool_call_scope
+from airflow.providers.common.ai.utils.logging import log_framework_usage
 from airflow.providers.common.ai.utils.tool_definition import serialize_for_llm
 from airflow.providers.common.ai.utils.tool_metrics import calling_framework
 
@@ -118,6 +119,29 @@ def _describe_error_result(result: ResultMessage) -> str:
             text = f"{text} (+{omitted_errors} more)"
         details.append(f"{name}={text}")
     return f"The Claude Agent SDK run ended with an error result ({', '.join(details)})."
+
+
+def _log_usage(result: ResultMessage) -> None:
+    """
+    Log the tokens of ``result.model_usage``.
+
+    ``result.usage`` covers only the main agent loop of one turn. ``model_usage`` covers
+    every model call and is a running total for the session, so the latest result is read
+    rather than summed.
+    """
+    models = list((result.model_usage or {}).values())
+    if not models or any(m.get("inputTokens") is None or m.get("outputTokens") is None for m in models):
+        return
+    cache_read = sum(m.get("cacheReadInputTokens") or 0 for m in models)
+    cache_write = sum(m.get("cacheCreationInputTokens") or 0 for m in models)
+    log_framework_usage(
+        log,
+        input_tokens=sum(m["inputTokens"] for m in models) + cache_read + cache_write,
+        output_tokens=sum(m["outputTokens"] for m in models),
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        label="run complete (session totals)",
+    )
 
 
 class _Run:
@@ -298,6 +322,7 @@ class AirflowTools:
                 raise RuntimeError("The Claude Agent SDK stream ended without a ResultMessage.")
             if error_result is not None:
                 raise RuntimeError(_describe_error_result(error_result))
+            _log_usage(result)
             raised = False
             return result
         finally:

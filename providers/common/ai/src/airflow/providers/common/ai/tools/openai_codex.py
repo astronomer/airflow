@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING, Any
 
 from airflow.providers.common.ai.tools import AirflowTool, ToolCallError, _collect_tools
 from airflow.providers.common.ai.tools._from_toolset import bound_detail, close_stream, tool_call_scope
+from airflow.providers.common.ai.utils.logging import log_framework_usage
 from airflow.providers.common.ai.utils.tool_definition import serialize_for_llm
 from airflow.providers.common.ai.utils.tool_metrics import calling_framework
 
@@ -200,6 +201,20 @@ def _find_final_response(items: list[ThreadItem]) -> str | None:
         if message.phase is None and last_unphased is None:
             last_unphased = message.text
     return last_unphased
+
+
+def _log_usage(usage: ThreadTokenUsage) -> None:
+    # ``total`` covers the thread so far; ``last`` only its latest model request.
+    total = usage.total
+    log_framework_usage(
+        log,
+        input_tokens=total.input_tokens,
+        output_tokens=total.output_tokens,
+        total_tokens=total.total_tokens,
+        cache_read_tokens=total.cached_input_tokens,
+        cache_write_tokens=total.cache_write_input_tokens,
+        label="run complete (thread totals)",
+    )
 
 
 class _Run:
@@ -511,6 +526,8 @@ class AirflowTools:
             if finished.status != TurnStatus.completed:
                 detail = f": {bound_detail(finished.error.message)}" if finished.error else ""
                 raise RuntimeError(f"The Codex turn ended with status {finished.status.value}{detail}")
+            if usage is not None:
+                _log_usage(usage)
             raised = False
             return TurnResult(
                 id=finished.id,

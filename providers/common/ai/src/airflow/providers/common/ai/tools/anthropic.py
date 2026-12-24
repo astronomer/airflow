@@ -48,11 +48,12 @@ from airflow.providers.common.ai.exceptions import ToolRunnerMaxIterationsError
 from airflow.providers.common.ai.tools import AirflowTool, ToolCallError, _collect_tools
 from airflow.providers.common.ai.tools._from_toolset import tool_call_scope
 from airflow.providers.common.ai.utils.coroutines import run_coroutine_sync
+from airflow.providers.common.ai.utils.logging import log_framework_usage
 from airflow.providers.common.ai.utils.tool_definition import serialize_for_llm
 from airflow.providers.common.ai.utils.tool_metrics import calling_framework
 
 if TYPE_CHECKING:
-    from anthropic.types.beta import BetaMessage
+    from anthropic.types.beta import BetaMessage, BetaUsage
     from anthropic.types.beta.parsed_beta_message import ParsedBetaMessage
 
     from airflow.providers.common.ai.tools import ToolSource
@@ -138,12 +139,16 @@ class AirflowTools:
         :raises ToolRunnerMaxIterationsError: when the runner reached ``max_iterations``
             while the model was still calling tools.
         """
+        usages: list[BetaUsage] = []
         with _run() as turn:
             for message in runner:
+                usages.append(message.usage)
                 with turn(message.id):
                     if _runs_tools(message):
                         runner.generate_tool_call_response()
-        return _answer(runner.until_done())
+        answer = _answer(runner.until_done())
+        _log_usage(usages)
+        return answer
 
 
 class AsyncAirflowTools:
@@ -179,12 +184,39 @@ class AsyncAirflowTools:
         :raises ToolRunnerMaxIterationsError: when the runner reached ``max_iterations``
             while the model was still calling tools.
         """
+        usages: list[BetaUsage] = []
         with _run() as turn:
             async for message in runner:
+                usages.append(message.usage)
                 with turn(message.id):
                     if _runs_tools(message):
                         await runner.generate_tool_call_response()
-        return _answer(await runner.until_done())
+        answer = _answer(await runner.until_done())
+        _log_usage(usages)
+        return answer
+
+
+def _log_usage(usages: list[BetaUsage]) -> None:
+    """Log the tokens of every model turn of a run, which the final message alone does not carry."""
+    entries: list[Any] = []
+    for usage in usages:
+        # ``iterations`` records every attempt; the top-level counts leave out compaction,
+        # advisor and declined fallback attempts.
+        entries.extend(getattr(usage, "iterations", None) or [usage])
+    if not entries or any(
+        getattr(entry, name, None) is None for entry in entries for name in ("input_tokens", "output_tokens")
+    ):
+        return
+    cache_read = sum(getattr(entry, "cache_read_input_tokens", None) or 0 for entry in entries)
+    cache_write = sum(getattr(entry, "cache_creation_input_tokens", None) or 0 for entry in entries)
+    log_framework_usage(
+        log,
+        # Anthropic's input_tokens excludes the cached ones.
+        input_tokens=sum(entry.input_tokens for entry in entries) + cache_read + cache_write,
+        output_tokens=sum(entry.output_tokens for entry in entries),
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+    )
 
 
 def _runs_tools(message: BetaMessage) -> bool:

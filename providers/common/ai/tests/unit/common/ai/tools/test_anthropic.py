@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import re
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -65,7 +66,9 @@ class _ScriptedModel:
         calls: int = 1,
         stop_reason: str = "tool_use",
         per_turn: int = 1,
+        usages: list[dict[str, Any] | None] | None = None,
     ) -> None:
+        self.usages = usages
         self.tool_name = tool_name
         self.tool_input = tool_input
         self.calls = calls
@@ -114,7 +117,9 @@ class _ScriptedModel:
                 "content": content,
                 "stop_reason": stop_reason,
                 "stop_sequence": None,
-                "usage": {"input_tokens": 1, "output_tokens": 1},
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+                if self.usages is None
+                else self.usages[turn - 1],
             },
         )
 
@@ -197,6 +202,24 @@ def _tool(result: ToolResult | Exception, ran: list[dict[str, Any]] | None = Non
     )
 
 
+def _usage_events(caplog) -> list[str]:
+    return [message for message in caplog.messages if message.startswith("LLM ")]
+
+
+def _iteration(
+    kind: str, input_tokens: int, output_tokens: int, *, cache_read: int = 0, cache_write: int = 0
+) -> dict[str, Any]:
+    """One entry of ``usage.iterations`` as the Messages API sends it."""
+    return {
+        "type": kind,
+        "model": "claude-test",
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_write,
+    }
+
+
 @pytest.mark.parametrize("tools_class", [AirflowTools, AsyncAirflowTools])
 def test_each_toolset_tool_becomes_a_runner_tool_with_its_schema(tools_class):
     tools = tools_class(_tool(ToolResult("ok")), SQLToolset("pg_default"))
@@ -228,6 +251,89 @@ def test_a_runner_tool_does_not_share_the_source_schema(tools_class):
 
 
 class TestRun:
+    def test_the_usage_of_every_turn_is_logged_as_one_total(self, run_agent, caplog):
+        model = _ScriptedModel(
+            "lookup",
+            {"key": "a"},
+            usages=[
+                {"input_tokens": 10, "output_tokens": 3, "cache_creation_input_tokens": 200},
+                {
+                    "input_tokens": 20,
+                    "output_tokens": 5,
+                    "cache_read_input_tokens": 300,
+                    "iterations": [
+                        _iteration("compaction", 950, 70, cache_read=40, cache_write=10),
+                        _iteration("message", 20, 5, cache_read=300),
+                    ],
+                },
+            ],
+        )
+
+        with caplog.at_level(logging.INFO):
+            run_agent(model, _tool(ToolResult("ok")))
+
+        assert _usage_events(caplog) == [
+            "LLM run complete: input_tokens=1530, output_tokens=78, total_tokens=1608",
+            "LLM prompt cache: cache_read_tokens=340, cache_write_tokens=210",
+        ]
+
+    @pytest.mark.parametrize(
+        ("second_turn_usage", "expected"),
+        [
+            pytest.param(
+                {
+                    "input_tokens": 20,
+                    "output_tokens": 5,
+                    "iterations": [
+                        _iteration("message", 12, 2),
+                        _iteration("advisor_message", 500, 40),
+                        _iteration("message", 8, 3),
+                    ],
+                },
+                "input_tokens=530, output_tokens=48, total_tokens=578",
+                id="advisor",
+            ),
+            pytest.param(
+                {
+                    "input_tokens": 412,
+                    "output_tokens": 264,
+                    "iterations": [
+                        _iteration("message", 535, 0),
+                        _iteration("fallback_message", 412, 264),
+                    ],
+                },
+                "input_tokens=957, output_tokens=267, total_tokens=1224",
+                id="fallback",
+            ),
+        ],
+    )
+    def test_the_usage_of_every_model_in_a_turn_is_logged(
+        self, run_agent, caplog, second_turn_usage, expected
+    ):
+        model = _ScriptedModel(
+            "lookup", {"key": "a"}, usages=[{"input_tokens": 10, "output_tokens": 3}, second_turn_usage]
+        )
+
+        with caplog.at_level(logging.INFO):
+            run_agent(model, _tool(ToolResult("ok")))
+
+        assert _usage_events(caplog) == [f"LLM run complete: {expected}"]
+
+    @pytest.mark.parametrize(
+        "second_turn_usage",
+        [pytest.param(None, id="no-usage"), pytest.param({"input_tokens": 20}, id="no-output-tokens")],
+    )
+    def test_no_usage_is_logged_when_a_turn_does_not_report_it(self, run_agent, caplog, second_turn_usage):
+        model = _ScriptedModel(
+            "lookup", {"key": "a"}, usages=[{"input_tokens": 10, "output_tokens": 3}, second_turn_usage]
+        )
+
+        with caplog.at_level(logging.INFO):
+            message = run_agent(model, _tool(ToolResult("ok")))
+
+        assert _answer(message) is not None
+        assert _usage_events(caplog) == []
+
     def test_the_model_reads_a_toolset_result(self, run_agent):
         ts = SQLToolset("pg_default")
         ts._hook = _make_mock_db_hook(records=[(1, "Ada")], last_description=[("id",), ("name",)])

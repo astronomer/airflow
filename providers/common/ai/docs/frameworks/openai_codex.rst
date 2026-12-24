@@ -89,6 +89,11 @@ exception; give Codex that MCP server directly instead. Each tool:
   counted in the ``common_ai.tool_calls`` metric with ``framework=openai_codex`` (see
   :doc:`../observability`).
 
+When ``run()`` returns, the task log shows ``input_tokens``, ``output_tokens`` and
+``total_tokens`` from the thread's total usage, so on a thread that has run several turns
+they include the earlier ones. A run that raises logs no usage, though its tokens were still
+spent.
+
 The tool server only accepts requests that carry a bearer token. ``127.0.0.1`` is not a
 boundary between tasks: other processes on the same worker can connect to it. ``serve()``
 generates a new random token for each block, compares it in constant time, answers ``401``

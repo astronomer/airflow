@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Logging utilities for pydantic-ai agent runs."""
+"""Logging utilities for agent runs."""
 
 from __future__ import annotations
 
@@ -77,14 +77,47 @@ def log_run_usage(logger: Logger | logging.Logger, usage: RunUsage, *, outcome: 
     _log_cache_and_cost(logger, usage)
 
 
-def _log_cache_and_cost(logger: Logger | logging.Logger, usage: RunUsage) -> None:
-    if usage.cache_read_tokens or usage.cache_write_tokens:
-        # Part of input_tokens, broken out so the effect of ``cache_prompt`` shows up in the log.
+def log_framework_usage(
+    logger: Logger | logging.Logger,
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    total_tokens: int | None = None,
+    cache_read_tokens: int | None = None,
+    cache_write_tokens: int | None = None,
+    label: str = "run complete",
+) -> None:
+    """
+    Log token usage reported by an agent framework other than pydantic-ai.
+
+    :param input_tokens: All input tokens, including those read from or written to the cache.
+    :param total_tokens: The framework's own total; input plus output when it reports none.
+    :param label: What the counts cover.
+    """
+    logger.info(
+        "LLM %s: input_tokens=%s, output_tokens=%s, total_tokens=%s",
+        label,
+        input_tokens,
+        output_tokens,
+        total_tokens if total_tokens is not None else input_tokens + output_tokens,
+    )
+    _log_cache(logger, cache_read_tokens, cache_write_tokens)
+
+
+def _log_cache(
+    logger: Logger | logging.Logger, cache_read_tokens: int | None, cache_write_tokens: int | None
+) -> None:
+    if cache_read_tokens or cache_write_tokens:
+        # Part of input_tokens.
         logger.info(
             "LLM prompt cache: cache_read_tokens=%s, cache_write_tokens=%s",
-            usage.cache_read_tokens,
-            usage.cache_write_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
         )
+
+
+def _log_cache_and_cost(logger: Logger | logging.Logger, usage: RunUsage) -> None:
+    _log_cache(logger, usage.cache_read_tokens, usage.cache_write_tokens)
     if usage.cost is not None:
         # %s on a small Decimal renders scientific notation (e.g. "7.5E-7"); format as
         # plain decimal so cheap runs show a readable dollar amount.

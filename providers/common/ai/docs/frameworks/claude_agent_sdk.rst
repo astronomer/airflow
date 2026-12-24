@@ -119,6 +119,14 @@ exception; give the SDK the MCP server directly instead, with
   counted in the ``common_ai.tool_calls`` metric with ``framework=claude_agent_sdk`` (see
   :doc:`../observability`).
 
+When ``run()`` returns, the task log shows ``input_tokens``, ``output_tokens`` and
+``total_tokens``, taken from the result's ``model_usage`` and summed over models.
+``input_tokens`` includes cached tokens. These are running totals for the session, so on a
+``ClaudeSDKClient`` used for several turns they include the earlier ones. A resumed or forked
+session may include earlier usage too, depending on the CLI version, and ``/clear`` starts
+the totals over. They can mix several models, so one model's rate does not price them. A run
+that raises logs no usage, though its tokens were still spent.
+
 When a tool fails
 -------------------
 

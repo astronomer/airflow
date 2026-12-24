@@ -21,6 +21,7 @@ import copy
 import dataclasses
 import importlib
 import json
+import logging
 import os
 import signal
 import sys
@@ -164,6 +165,10 @@ def _build_turn_completed(
             ),
         ),
     )
+
+
+def _usage_events(caplog) -> list[str]:
+    return [message for message in caplog.messages if message.startswith("LLM ")]
 
 
 def _build_turn(stream: AsyncIterator[Notification]) -> Any:
@@ -435,6 +440,42 @@ class TestHandler:
 
 
 class TestRun:
+    @pytest.mark.asyncio
+    async def test_the_thread_total_usage_is_logged(self, ok_tools, caplog):
+        last = TokenUsageBreakdown(
+            cached_input_tokens=1, input_tokens=3, output_tokens=4, reasoning_output_tokens=0, total_tokens=7
+        )
+        total = TokenUsageBreakdown(
+            cache_write_input_tokens=200,
+            cached_input_tokens=300,
+            input_tokens=900,
+            output_tokens=50,
+            reasoning_output_tokens=0,
+            total_tokens=975,
+        )
+        usage = Notification(
+            method="thread/tokenUsage/updated",
+            payload=ThreadTokenUsageUpdatedNotification(
+                thread_id=THREAD_ID, turn_id=TURN_ID, token_usage=ThreadTokenUsage(last=last, total=total)
+            ),
+        )
+
+        with caplog.at_level(logging.INFO):
+            await ok_tools.run(_build_turn(_stream_notifications([usage, _build_turn_completed()])))
+
+        assert _usage_events(caplog) == [
+            "LLM run complete (thread totals): input_tokens=900, output_tokens=50, total_tokens=975",
+            "LLM prompt cache: cache_read_tokens=300, cache_write_tokens=200",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_no_usage_is_logged_when_the_turn_does_not_report_it(self, ok_tools, caplog):
+        with caplog.at_level(logging.INFO):
+            result = await ok_tools.run(_build_turn(_stream_notifications([_build_turn_completed()])))
+
+        assert result.usage is None
+        assert _usage_events(caplog) == []
+
     @pytest.mark.asyncio
     async def test_run_returns_the_turn_result(self, ok_tools):
         stream = _stream_notifications(

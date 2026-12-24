@@ -20,6 +20,7 @@ import asyncio
 import copy
 import importlib
 import json
+import logging
 import re
 import sys
 from collections.abc import AsyncIterator
@@ -133,6 +134,21 @@ async def _fake_cli(
             await handlers[tool_name](args)
         yield _user_message()
     yield final if final is not None else _result_message()
+
+
+def _usage_events(caplog) -> list[str]:
+    return [message for message in caplog.messages if message.startswith("LLM ")]
+
+
+def _model_usage(**overrides: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "inputTokens": 10,
+        "outputTokens": 3,
+        "cacheReadInputTokens": 0,
+        "cacheCreationInputTokens": 0,
+    }
+    fields.update(overrides)
+    return fields
 
 
 async def _call_real_server(tools: AirflowTools, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -379,6 +395,49 @@ class TestHandler:
 
 
 class TestRun:
+    @pytest.mark.asyncio
+    async def test_the_latest_running_usage_total_of_every_model_is_logged(self, caplog):
+        first = _result_message(model_usage={"claude-test": _model_usage()})
+        latest = _result_message(
+            model_usage={
+                "claude-test": _model_usage(inputTokens=30, outputTokens=8, cacheCreationInputTokens=200),
+                "claude-small": _model_usage(inputTokens=5, outputTokens=2, cacheReadInputTokens=300),
+            }
+        )
+
+        async def stream() -> AsyncIterator[Message]:
+            yield first
+            yield latest
+
+        with caplog.at_level(logging.INFO):
+            await AirflowTools(_tool(ToolResult("ok"))).run(stream())
+
+        assert _usage_events(caplog) == [
+            "LLM run complete (session totals): input_tokens=535, output_tokens=10, total_tokens=545",
+            "LLM prompt cache: cache_read_tokens=300, cache_write_tokens=200",
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model_usage",
+        [
+            pytest.param(None, id="not-reported"),
+            pytest.param({}, id="no-models"),
+            pytest.param({"claude-test": {"inputTokens": 10}}, id="no-output-tokens"),
+        ],
+    )
+    async def test_no_usage_is_logged_when_the_result_does_not_report_it(self, caplog, model_usage):
+        result = _result_message(model_usage=model_usage)
+
+        async def stream() -> AsyncIterator[Message]:
+            yield result
+
+        with caplog.at_level(logging.INFO):
+            returned = await AirflowTools(_tool(ToolResult("ok"))).run(stream())
+
+        assert returned is result
+        assert _usage_events(caplog) == []
+
     @pytest.mark.asyncio
     async def test_run_returns_the_result_message(self):
         tools, handlers = _build_tools(_tool(ToolResult("ok")))

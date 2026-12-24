@@ -98,6 +98,13 @@ server's tools with the SDK's ``anthropic.lib.tools.mcp.async_mcp_tool()`` inste
   counted in the ``common_ai.tool_calls`` metric with ``framework=anthropic`` (see
   :doc:`../observability`).
 
+When ``run()`` returns, the task log shows the run's ``input_tokens``, ``output_tokens`` and
+``total_tokens``, summed over every model turn. ``input_tokens`` includes cached tokens.
+The totals cover every model that took part, including an advisor or fallback model, so one
+model's rate does not price them. They also include attempts that were declined, some of
+which Anthropic does not bill. A run that raises logs no usage, though its tokens were
+still spent.
+
 When a tool fails
 -----------------
 
