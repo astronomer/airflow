@@ -23,10 +23,6 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-
-# The example's Verdict uses UseEnumMemberDocstrings, new in pydantic-ai-slim 2.46.0.
-pytest.importorskip("pydantic_ai", minversion="2.46.0")
-
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
     ModelResponse,

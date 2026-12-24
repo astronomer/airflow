@@ -393,16 +393,13 @@ in ``fallback_rules``, each rule is tried against the chain's own error and then
 error of the **last** connection, rule by rule in the order listed. A rule written as
 ``RetryRule(exception=ModelHTTPError, ...)`` therefore matches again, and a rule set that tells
 failures apart by exception type, such as retrying a rate-limit error but failing a bad-request
-error, keeps telling them apart. To separate those two, name ``ModelRateLimitError`` (from
-pydantic-ai-slim 2.59.0) and ``ModelRequestRejectedError`` (from 2.62.0) in the rules. This
-provider supports pydantic-ai-slim from 2.46.0. Before 2.59.0 a 429 is also a plain
-``ModelHTTPError``; from 2.59.0 to 2.61.x a rule can single out a rate limit but not a
-rejected request. When the connections failed with different errors, the last one decides;
-an earlier connection's rate limit does not make a final bad request retryable, and the
-reverse. A decision taken on the last connection's error says so in its reason. A rule
-cannot tell two failures of the same type apart, such as two ``ModelHTTPError`` with
-different status codes; that needs a classifier. Only these policies look at the members: a
-plain ``ExceptionRetryPolicy`` still compares the chain's own error, so match
+error, keeps telling them apart. To separate those two, name ``ModelRateLimitError`` and
+``ModelRequestRejectedError`` in the rules. When the connections failed with different errors,
+the last one decides; an earlier connection's rate limit does not make a final bad request
+retryable, and the reverse. A decision taken on the last connection's error says so in its
+reason. A rule cannot tell two failures of the same type apart, such as two ``ModelHTTPError``
+with different status codes; that needs a classifier. Only these policies look at the members:
+a plain ``ExceptionRetryPolicy`` still compares the chain's own error, so match
 ``FallbackExceptionGroup`` there.
 
 The model that classifies sees the same detail. The prompt lists each connection's error by

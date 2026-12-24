@@ -109,7 +109,7 @@ def load_run_usage(raw: Any, *, key: str) -> RunUsage:
             # most for copy_run_usage's dump/load round trip of a live RunUsage).
             kwargs["details"] = dict(value)
         elif field.type in (float, "float"):
-            # A measure rather than a count, such as ``audio_seconds`` (pydantic-ai 2.50+).
+            # A measure rather than a count, such as ``audio_seconds``.
             # usage.py uses postponed annotations, so ``field.type`` is the string "float".
             if not isinstance(value, (int, float)) or isinstance(value, bool):
                 raise ValueError(

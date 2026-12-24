@@ -17,10 +17,10 @@
 """
 Example Dag: a decision model decides the agent's refunds, and a person decides the ones it is unsure of.
 
-Prerequisites: Airflow 3.3 or later, ``pydantic-ai-slim`` 2.46.0 or later, a
-``pydanticai_default`` connection for the agent's text model, and a ``decision_default``
-connection whose model is a decision model, such as TypeSafe Jev: ``password=<API key>``,
-``extra='{"model": "typesafe:jev-1.13.0"}'``, and the provider's ``typesafe`` extra.
+Prerequisites: Airflow 3.3 or later, a ``pydanticai_default`` connection for the agent's
+text model, and a ``decision_default`` connection whose model is a decision model, such as
+TypeSafe Jev: ``password=<API key>``, ``extra='{"model": "typesafe:jev-1.13.0"}'``, and the
+provider's ``typesafe`` extra.
 """
 
 from __future__ import annotations

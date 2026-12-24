@@ -133,7 +133,7 @@ reaches (connections and toolsets alike), see :doc:`supported_services`.
    * - Decision models behind the System One API: Ollama, Strands Decider, Kev and others
        (do not write text)
      - ``system-one:``
-     - None (``pydantic-ai-slim`` 2.53.0+)
+     - None
      - ``pydanticai`` with the server URL in **Host** (:doc:`decision_models`)
      - API key in **Password**, if the server takes one
 

@@ -41,7 +41,6 @@ from airflow.providers.common.ai.exceptions import SQLToolsetConnectionError
 from airflow.providers.common.ai.toolsets.sql import SQLToolset
 from airflow.providers.common.ai.utils.sql_search import KeywordTableSearchBackend
 from airflow.providers.common.ai.utils.sql_validation import SQLSafetyError, parse_sql
-from airflow.providers.common.ai.utils.tool_definition import _SUPPORTS_RETURN_SCHEMA
 from airflow.providers.common.compat.sdk import BaseHook
 from airflow.providers.common.sql.hooks.sql import DbApiHook
 
@@ -198,9 +197,6 @@ class TestSQLToolsetGetTools:
         with pytest.raises(ValidationError):
             validator.validate_python({})
 
-    @pytest.mark.skipif(
-        not _SUPPORTS_RETURN_SCHEMA, reason="pydantic-ai too old for ToolDefinition.return_schema"
-    )
     def test_tools_declare_string_return_schema(self):
         # Every tool returns a JSON-encoded string, so code mode should see `-> str`.
         ts = SQLToolset("pg_default")

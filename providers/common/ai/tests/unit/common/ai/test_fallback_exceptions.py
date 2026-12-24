@@ -16,7 +16,10 @@
 # under the License.
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 from pydantic_ai.exceptions import FallbackExceptionGroup
+from pydantic_ai.messages import ModelRequestAttempt
 
 from airflow.providers.common.ai.fallback_exceptions import FallbackChainExhaustedError
 
@@ -33,10 +36,11 @@ class TestFromGroup:
         assert error.replayed_steps == 2
         assert error.recorded_steps == 1
 
-    def test_group_without_attempts_yields_empty_attempts(self):
-        # Stands in for the group pydantic-ai-slim raised before 2.55.0, which had no ``attempts``.
-        group = ExceptionGroup("failed", [ValueError("x")])
+    def test_keeps_the_attempts_of_the_group(self):
+        group = FallbackExceptionGroup("failed", [ValueError("x")])
+        attempt = MagicMock(spec=ModelRequestAttempt)
+        group.attempts = (attempt,)
 
-        error = FallbackChainExhaustedError.from_group(group)  # type: ignore[arg-type]
+        error = FallbackChainExhaustedError.from_group(group)
 
-        assert error.attempts == ()
+        assert error.attempts == (attempt,)

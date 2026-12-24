@@ -143,8 +143,7 @@ def _get_chosen_toolset_id(leaf: AbstractToolset[Any]) -> str | None:
     An ``MCPToolset`` without an id derives one from its server's hostname, but durable steps
     are only named after an id that was chosen for the toolset.
     """
-    # Before ``_explicit_id`` (pydantic-ai 2.62) no toolset derived its id, so ``id`` is the chosen one.
-    return getattr(leaf, "_explicit_id", leaf.id)
+    return leaf._explicit_id
 
 
 # The id ``_give_durable_ids`` gives the n-th ``FunctionToolset`` without one. The same agent gets the

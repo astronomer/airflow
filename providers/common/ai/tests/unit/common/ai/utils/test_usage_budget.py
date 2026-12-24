@@ -34,11 +34,8 @@ from airflow.providers.common.ai.utils.usage_budget import (
 
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_3_PLUS
 
-# Float measures such as ``audio_seconds``, added to RunUsage in pydantic-ai 2.50.
+# Float measures such as ``audio_seconds``.
 _FLOAT_FIELDS = [field.name for field in dataclasses.fields(RunUsage) if field.type in (float, "float")]
-requires_float_field = pytest.mark.skipif(
-    not _FLOAT_FIELDS, reason="RunUsage has no float field before pydantic-ai 2.50"
-)
 
 
 class TestDumpLoadRunUsage:
@@ -103,7 +100,6 @@ class TestDumpLoadRunUsage:
         assert copy_run_usage(usage) == usage
         assert load_run_usage(dump_run_usage(usage), key=USAGE_BUDGET_KEY) == usage
 
-    @requires_float_field
     @pytest.mark.parametrize("value", [0.0, 1.5, 2], ids=["zero", "fraction", "int"])
     def test_float_fields_load_as_float(self, value):
         raw = dump_run_usage(RunUsage(requests=1))
@@ -115,7 +111,6 @@ class TestDumpLoadRunUsage:
             assert getattr(loaded, name) == value
             assert isinstance(getattr(loaded, name), float)
 
-    @requires_float_field
     @pytest.mark.parametrize("value", ["1.5", True], ids=["string", "bool"])
     def test_float_field_not_a_number_raises_valueerror_naming_the_key(self, value):
         raw = {_FLOAT_FIELDS[0]: value}

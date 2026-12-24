@@ -14,29 +14,22 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Version-tolerant helpers for building pydantic-ai ``ToolDefinition`` objects."""
+"""Helpers for building pydantic-ai ``ToolDefinition`` objects."""
 
 from __future__ import annotations
 
 import base64
-import dataclasses
 import json
 from typing import Any, Literal
 
-from pydantic_ai.tools import ToolDefinition
 from pydantic_core import SchemaValidator, core_schema
 
 from airflow.providers.common.ai.utils.masking import dumps_masked, mask_secrets
 
-# ``ToolDefinition.return_schema`` is newer than the provider's pydantic-ai
-# floor. Detect it once so callers can include the kwarg only when supported,
-# rather than raising ``TypeError`` on older installs.
-_SUPPORTS_RETURN_SCHEMA = any(f.name == "return_schema" for f in dataclasses.fields(ToolDefinition))
-
 
 def return_schema_kwargs(schema: dict[str, Any]) -> dict[str, Any]:
     """
-    Return ``{"return_schema": schema}`` when pydantic-ai supports the field, else ``{}``.
+    Return the ``ToolDefinition`` kwargs that declare a tool's return schema.
 
     ``return_schema`` lets CodeMode (the Monty sandbox) render a typed function
     signature for a tool (``-> str``) instead of ``-> Any``, which helps the
@@ -44,9 +37,7 @@ def return_schema_kwargs(schema: dict[str, Any]) -> dict[str, Any]:
 
     :param schema: A JSON Schema fragment describing the tool's return value.
     """
-    if _SUPPORTS_RETURN_SCHEMA:
-        return {"return_schema": schema}
-    return {}
+    return {"return_schema": schema}
 
 
 def serialize_for_llm(value: Any) -> str:
@@ -77,9 +68,6 @@ def serialize_for_llm(value: Any) -> str:
         return mask_secrets(str(mask_secrets(value)))
 
 
-_SUPPORTS_METADATA = any(f.name == "metadata" for f in dataclasses.fields(ToolDefinition))
-
-
 def code_arg_kwargs(arg_name: str, language: str) -> dict[str, Any]:
     """
     Mark a tool as a code-execution surface whose ``arg_name`` argument holds code.
@@ -92,15 +80,10 @@ def code_arg_kwargs(arg_name: str, language: str) -> dict[str, Any]:
     marker, a sandbox tool is folded in and the generated orchestration runs
     in-process on the worker -- the opposite of what a sandbox tool is for.
 
-    Returns ``{}`` when the installed pydantic-ai predates
-    ``ToolDefinition.metadata``, matching :func:`return_schema_kwargs`.
-
     :param arg_name: The tool argument that carries the code or command.
     :param language: Language tag for the argument, e.g. ``"shell"``.
     """
-    if _SUPPORTS_METADATA:
-        return {"metadata": {"code_arg_name": arg_name, "code_arg_language": language}}
-    return {}
+    return {"metadata": {"code_arg_name": arg_name, "code_arg_language": language}}
 
 
 def _fragment_to_core_schema(fragment: dict[str, Any]) -> core_schema.CoreSchema:

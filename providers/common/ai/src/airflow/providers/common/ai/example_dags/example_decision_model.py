@@ -21,9 +21,8 @@ A decision model answers typed questions and cannot write text, so it suits a br
 (pick one of these task ids) and a classification (pick one of these labels), and nothing
 that produces prose. See the "Decision models" guide in this provider's documentation.
 
-Prerequisites: ``pydantic-ai-slim`` 2.46.0 or later (2.53.0 for ``system-one:``), and a
-connection ``decision_default`` with ``conn_type='pydanticai'`` whose model is a decision model,
-either:
+Prerequisites: a connection ``decision_default`` with ``conn_type='pydanticai'`` whose model is
+a decision model, either:
 
 - TypeSafe Jev: ``password=<API key>``, ``extra='{"model": "typesafe:jev-1.13.0"}'``, and
   ``pip install 'apache-airflow-providers-common-ai[typesafe]'``, or

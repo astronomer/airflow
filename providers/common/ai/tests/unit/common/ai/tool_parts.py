@@ -15,23 +15,21 @@
 # specific language governing permissions and limitations
 # under the License.
 """
-Classify the message parts that answer a tool call, across pydantic-ai versions.
+Classify the message parts that answer a tool call.
 
-Before pydantic-ai 2.60 a tool the model must call again answers with a ``RetryPromptPart``; from
-2.60 it answers with the call's own ``ToolReturnPart`` whose ``outcome`` is ``"retried"``.
+A tool the model must call again answers with the call's own ``ToolReturnPart`` whose ``outcome``
+is ``"retried"``.
 """
 
 from __future__ import annotations
 
 from typing import Any, TypeGuard
 
-from pydantic_ai.messages import RetryPromptPart, ToolReturnPart
+from pydantic_ai.messages import ToolReturnPart
 
 
-def is_tool_retry(part: Any) -> TypeGuard[RetryPromptPart | ToolReturnPart]:
-    return isinstance(part, RetryPromptPart) or (
-        isinstance(part, ToolReturnPart) and getattr(part, "outcome", None) == "retried"
-    )
+def is_tool_retry(part: Any) -> TypeGuard[ToolReturnPart]:
+    return isinstance(part, ToolReturnPart) and part.outcome == "retried"
 
 
 def is_tool_result(part: Any) -> TypeGuard[ToolReturnPart]:

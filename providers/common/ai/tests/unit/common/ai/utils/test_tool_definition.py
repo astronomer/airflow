@@ -17,12 +17,10 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import patch
 
 import pytest
 from pydantic_core import ValidationError
 
-from airflow.providers.common.ai.utils import tool_definition
 from airflow.providers.common.ai.utils.tool_definition import (
     build_args_validator,
     return_schema_kwargs,
@@ -30,14 +28,8 @@ from airflow.providers.common.ai.utils.tool_definition import (
 )
 
 
-def test_returns_kwarg_when_supported():
-    with patch.object(tool_definition, "_SUPPORTS_RETURN_SCHEMA", True):
-        assert return_schema_kwargs({"type": "string"}) == {"return_schema": {"type": "string"}}
-
-
-def test_returns_empty_when_unsupported():
-    with patch.object(tool_definition, "_SUPPORTS_RETURN_SCHEMA", False):
-        assert return_schema_kwargs({"type": "string"}) == {}
+def test_return_schema_kwargs_carries_the_schema():
+    assert return_schema_kwargs({"type": "string"}) == {"return_schema": {"type": "string"}}
 
 
 TOOL_SCHEMA = {

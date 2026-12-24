@@ -31,7 +31,6 @@ from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
-    RetryPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -55,6 +54,8 @@ from airflow.providers.common.compat.sdk import (
     Connection,
 )
 from airflow.providers.http.hooks.http import HttpHook
+
+from unit.common.ai.tool_parts import is_tool_retry
 
 HTTP_HOOK = "airflow.providers.common.ai.toolsets.http.HttpHook"
 
@@ -116,13 +117,8 @@ def _call(toolset: HttpToolset, response: Response, args: dict[str, Any] | None 
     return result, hook_cls
 
 
-def _is_retry(part: Any) -> bool:
-    # Newer pydantic-ai reports a retry as a ToolReturnPart with outcome "retried".
-    return isinstance(part, RetryPromptPart) or getattr(part, "outcome", None) == "retried"
-
-
 def _is_successful_tool_return(part: Any) -> bool:
-    return part.part_kind == "tool-return" and not _is_retry(part)
+    return part.part_kind == "tool-return" and not is_tool_retry(part)
 
 
 class TestToolSchema:
@@ -404,7 +400,7 @@ class TestToolSchema:
             "service": "orders",
             "region": "eu-west",
         }
-        retry_prompts = [part for message in last_seen for part in message.parts if _is_retry(part)]
+        retry_prompts = [part for message in last_seen for part in message.parts if is_tool_retry(part)]
         assert len(retry_prompts) == 1
         retry_text = str(retry_prompts[0].content)
         assert "region" in retry_text

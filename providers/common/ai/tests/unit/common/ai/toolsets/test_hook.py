@@ -47,7 +47,6 @@ from airflow.providers.common.ai.toolsets.hook import (
     _parse_return_doc,
 )
 from airflow.providers.common.ai.utils.tool_definition import (
-    _SUPPORTS_RETURN_SCHEMA,
     serialize_for_llm,
 )
 
@@ -268,9 +267,6 @@ class TestHookToolsetGetTools:
         tools = asyncio.run(ts.get_tools(ctx=MagicMock(spec=RunContext)))
         assert tools["list_keys"].tool_def.sequential is True
 
-    @pytest.mark.skipif(
-        not _SUPPORTS_RETURN_SCHEMA, reason="pydantic-ai too old for ToolDefinition.return_schema"
-    )
     def test_tools_declare_string_return_schema(self):
         # call_tool always returns a serialized string, so code mode should see `-> str`.
         hook = _FakeHook()
