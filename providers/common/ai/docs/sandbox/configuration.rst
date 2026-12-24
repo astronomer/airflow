@@ -95,7 +95,7 @@ opens outbound access. Backends differ in what they can enforce:
    * - OpenSandbox
      - Yes, if the egress sidecar runs in ``dns+nft`` mode
      - Yes, same condition
-     - No
+     - Yes, same condition, any port
      - Yes
    * - OpenShell
      - Yes

@@ -182,17 +182,33 @@ into an OpenSandbox network policy when it creates the sandbox:
    * - ``allow_egress_to=["pypi.org"]``
      - Deny-all, with an allow rule for each host
      - As above
+   * - ``allow_egress_to_cidrs=["10.20.0.0/16"]``
+     - Deny-all, with an allow rule for each range
+     - As above
    * - ``block_network=False``
      - No policy
      - Open egress. Works on a server without the egress sidecar
-   * - ``block_network=False`` with ``allow_egress_to``
+   * - ``block_network=False`` with ``allow_egress_to`` or ``allow_egress_to_cidrs``
      - Nothing; the sandbox is not created
-     - The task fails: "SandboxSpec.allow_egress_to only narrows a deny-by-default
-       policy; set block_network=True or remove the allowlist."
-   * - ``allow_egress_to_cidrs``
-     - Nothing; the sandbox is not created
-     - The task fails: the backend does not translate address ranges into OpenSandbox
-       rules
+     - The task fails: "SandboxSpec.allow_egress_to and allow_egress_to_cidrs only
+       narrow a deny-by-default policy; set block_network=True or remove the
+       allowlist."
+
+``allow_egress_to`` and ``allow_egress_to_cidrs`` can be set together, and the sandbox
+may then reach the destinations on either list. An address range allows no hostname, so
+with only ``allow_egress_to_cidrs`` no name is resolved: connect to the service by its
+address. Ranges are IPv4 in CIDR notation, and a bare address becomes a ``/32``. An entry
+with host bits set, such as ``10.0.0.1/8``, an IPv6 range, ``0.0.0.0/0`` or anything that
+is not an address fails the task before anything is created. These checks apply to
+``allow_egress_to_cidrs`` only; entries in ``allow_egress_to`` are sent to the server as
+written.
+
+.. warning::
+
+   You run the server, so allowing a private range, such as ``10.0.0.0/8``, lets
+   model-written code connect to hosts on your internal network. A wide range can also
+   include a cloud metadata address, such as ``169.254.169.254``. List only the addresses
+   the task needs.
 
 After creating a deny-all or allowlist sandbox, the backend reads the enforced policy and
 the sidecar's mode back from the sandbox. If the policy differs from the request or the
@@ -202,12 +218,6 @@ the default ``dns`` mode:
 .. code-block:: text
 
     airflow.providers.common.ai.sandbox.base.SandboxTerminalError: OpenSandbox did not enforce the requested network policy, so the sandbox was destroyed: its egress sidecar enforces it in 'dns' mode, and only "dns+nft" stops connections to numeric addresses rather than name resolution alone. Set [egress] mode = "dns+nft" in the server configuration. Or pass SandboxSpec(block_network=False) for a sandbox that may reach the network.
-
-An address allowlist fails the task before anything is created:
-
-.. code-block:: text
-
-    airflow.providers.common.ai.sandbox.base.SandboxTerminalError: SandboxSpec names allow_egress_to_cidrs, which this backend does not support yet. Use allow_egress_to with hostnames, or a backend that enforces address ranges, such as ModalSandboxBackend.
 
 Inside a deny-all sandbox on a ``dns+nft`` server, a connection to a numeric address
 times out and any hostname fails to resolve. A command that tried ``1.1.1.1:443`` and

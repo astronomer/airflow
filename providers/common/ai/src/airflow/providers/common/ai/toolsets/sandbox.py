@@ -1021,15 +1021,17 @@ class SandboxToolset(ToolPrefixMixin, AirflowToolset):
             return (
                 f"This sandbox reaches only {by_name}; and {by_address}. Anything else will fail. "
                 "The hosts accept HTTPS only, so plain HTTP to them fails; the address ranges accept "
-                "any port. Hostnames resolve, but only listed hosts and addresses answer."
+                "any port. Only listed hosts and addresses answer. Connect to an address range by IP "
+                "address, because a hostname that is not listed may fail to resolve, and one that "
+                "resolves may still be unreachable."
             )
         if hosts:
             return (
                 f"This sandbox reaches only {by_name}. Anything else, and plain HTTP to any host, will fail."
             )
         return (
-            f"This sandbox reaches only {by_address}. Anything else will fail; hostnames still resolve, "
-            "but only those addresses answer."
+            f"This sandbox reaches only {by_address}. Anything else will fail. Connect by IP address, "
+            "because a hostname may fail to resolve, and one that resolves may still be unreachable."
         )
 
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:

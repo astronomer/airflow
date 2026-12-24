@@ -35,6 +35,7 @@ from airflow.providers.common.ai.sandbox.base import (
     _check_export_deadline,
     _export_deadline,
     _new_sandbox_name,
+    _normalise_cidrs,
     _validate_positive_finite,
 )
 from airflow.providers.common.compat.sdk import BaseHook
@@ -291,17 +292,11 @@ class OpenSandboxBackend(SandboxBackend):
     def _get_network_policy(spec: SandboxSpec | None) -> NetworkPolicy | None:
         if spec is None:
             return None
-        if spec.allow_egress_to_cidrs:
-            raise SandboxTerminalError(
-                "SandboxSpec names allow_egress_to_cidrs, which this backend does not support yet. "
-                "Use allow_egress_to with hostnames, or a backend that enforces address ranges, "
-                "such as ModalSandboxBackend."
-            )
         if not spec.block_network:
-            if spec.allow_egress_to:
+            if spec.allow_egress_to or spec.allow_egress_to_cidrs:
                 raise SandboxTerminalError(
-                    "SandboxSpec.allow_egress_to only narrows a deny-by-default policy; "
-                    "set block_network=True or remove the allowlist."
+                    "SandboxSpec.allow_egress_to and allow_egress_to_cidrs only narrow a "
+                    "deny-by-default policy; set block_network=True or remove the allowlist."
                 )
             # No policy means intentionally open egress. Sending an explicit allow policy
             # unnecessarily requires the OpenSandbox egress sidecar.
@@ -309,7 +304,14 @@ class OpenSandboxBackend(SandboxBackend):
 
         from opensandbox.models.sandboxes import NetworkPolicy, NetworkRule
 
-        rules = [NetworkRule(action="allow", target=target) for target in spec.allow_egress_to or ()]
+        targets = list(spec.allow_egress_to or ())
+        if spec.allow_egress_to_cidrs:
+            targets += _normalise_cidrs(
+                spec.allow_egress_to_cidrs,
+                backend="the OpenSandbox backend",
+                rationale="an OpenSandbox rule target may also be a hostname",
+            )
+        rules = [NetworkRule(action="allow", target=target) for target in targets]
         # default_action is declared under its wire alias. populate_by_name means both
         # spellings work at runtime, but only the alias is in the typed signature.
         return NetworkPolicy(defaultAction="deny", egress=rules or None)

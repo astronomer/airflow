@@ -121,8 +121,9 @@ assuming the same Dag behaves identically everywhere:
   request, refusing a sidecar that filters only name resolution (``dns``) rather
   than connections (``dns+nft``); OpenShell enforces it in a per-sandbox supervisor
   on port 443 only, and reads the effective policy back at create and around every
-  operation. ``allow_egress_to_cidrs`` is enforced at the address layer on Modal and
-  refused on ``sbx``, OpenSandbox, OpenShell and Islo; OpenShell's address rules admit
+  operation. ``allow_egress_to_cidrs`` is enforced at the address layer on Modal and on
+  OpenSandbox with the sidecar in ``dns+nft`` mode, and refused on ``sbx``, OpenShell
+  and Islo; OpenShell's address rules admit
   TCP on listed ports only, and it also refuses ``block_network=False``. Islo has no
   per-host form and refuses the spec; Boat has no form of egress control at all and
   refuses every network restriction. Both refuse rather than provision something

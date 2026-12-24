@@ -318,19 +318,80 @@ class TestCreate:
         assert create.call_args.kwargs["network_policy"] is None
         create.return_value.get_egress_policy.assert_not_called()
 
-    def test_open_network_with_allowlist_is_refused(self):
+    @pytest.mark.parametrize(
+        "allowlist",
+        [{"allow_egress_to": ["example.com"]}, {"allow_egress_to_cidrs": ["203.0.113.0/24"]}],
+        ids=["hostnames", "cidrs"],
+    )
+    @mock.patch("opensandbox.SandboxSync.create", autospec=True)
+    def test_open_network_with_allowlist_is_refused(self, create, allowlist):
         backend = OpenSandboxBackend()
 
         with pytest.raises(SandboxTerminalError, match="block_network=True"):
-            backend.create(spec=SandboxSpec(block_network=False, allow_egress_to=["example.com"]))
+            backend.create(spec=SandboxSpec(block_network=False, **allowlist))
 
-    def test_cidr_allowlist_is_refused_fail_closed(self):
+        create.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("spec", "targets"),
+        [
+            (SandboxSpec(allow_egress_to_cidrs=["203.0.113.0/24"]), ["203.0.113.0/24"]),
+            (
+                SandboxSpec(allow_egress_to=["pypi.org"], allow_egress_to_cidrs=["10.20.0.0/16"]),
+                ["pypi.org", "10.20.0.0/16"],
+            ),
+            (SandboxSpec(allow_egress_to_cidrs=[" 203.0.113.7 "]), ["203.0.113.7/32"]),
+        ],
+        ids=["cidrs-only", "hostnames-and-cidrs", "bare-address"],
+    )
+    @mock.patch("opensandbox.SandboxSync.create", autospec=True)
+    def test_cidrs_become_allow_rules(self, create, spec, targets):
+        create.return_value = _created(_deny_policy(*targets))
+        backend = OpenSandboxBackend()
+        backend._connection_config = mock.sentinel.connection_config
+
+        assert backend.create(spec=spec) == "created"
+
+        policy = create.call_args.kwargs["network_policy"]
+        assert policy.default_action == "deny"
+        assert [(rule.action, rule.target) for rule in policy.egress] == [
+            ("allow", target) for target in targets
+        ]
+        create.return_value.destroy.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("cidrs", "message"),
+        [
+            (["203.0.113.1/24"], "must contain IPv4 address ranges"),
+            (["2001:db8::/32"], "the OpenSandbox backend's allowlist does not support IPv6"),
+            (["pypi.org"], "rule target may also be a hostname"),
+            (["203.0.113.0/24", "0.0.0.0/0"], "matches every address"),
+            ("203.0.113.0/24", "not one string"),
+        ],
+        ids=["host-bits", "ipv6", "not-an-address", "every-address", "bare-string"],
+    )
+    @mock.patch("opensandbox.SandboxSync.create", autospec=True)
+    def test_unsafe_cidrs_are_refused_before_anything_is_created(self, create, cidrs, message):
         backend = OpenSandboxBackend()
 
-        with pytest.raises(
-            SandboxTerminalError, match="allow_egress_to_cidrs, which this backend does not support yet"
-        ):
-            backend.create(spec=SandboxSpec(allow_egress_to_cidrs=["203.0.113.0/24"]))
+        with pytest.raises(SandboxTerminalError, match=message):
+            backend.create(spec=SandboxSpec(allow_egress_to_cidrs=cidrs))
+
+        create.assert_not_called()
+
+    @mock.patch("opensandbox.SandboxSync.create", autospec=True)
+    def test_read_back_missing_a_cidr_destroys_the_sandbox(self, create):
+        create.return_value = _created(_deny_policy("pypi.org"))
+        backend = OpenSandboxBackend()
+        backend._connection_config = mock.sentinel.connection_config
+
+        with pytest.raises(SandboxTerminalError, match="did not enforce the requested network policy"):
+            backend.create(
+                spec=SandboxSpec(allow_egress_to=["pypi.org"], allow_egress_to_cidrs=["203.0.113.0/24"])
+            )
+
+        create.return_value.destroy.assert_called_once_with()
+        assert backend._sandboxes == {}
 
     @mock.patch("opensandbox.SandboxSync.create", autospec=True)
     def test_enforced_deny_policy_is_read_back_before_the_sandbox_is_handed_out(self, create, egress_sidecar):

@@ -197,9 +197,9 @@ lives. To allow two ranges:
   sandbox has no IPv6 route.
 - **Hostnames still resolve.** Modal's resolver inside the sandbox answers every
   lookup, so ``pypi.org`` resolves and a connection to it then times out. The tool
-  description tells the model this, so that a successful lookup is not read as a
-  reachable host. DNS is still a channel out; only ``block_network=True`` with no
-  allowlist closes it.
+  description tells the model that a hostname which resolves may still be unreachable,
+  so that a successful lookup is not read as a reachable host. DNS is still a channel
+  out; only ``block_network=True`` with no allowlist closes it.
 - **Entries are canonical CIDR.** A bare address is written as ``/32``. A range with
   host bits set is refused rather than widened, because that is not what was written:
 

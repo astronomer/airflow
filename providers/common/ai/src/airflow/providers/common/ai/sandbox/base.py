@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import json
 import logging
 import math
@@ -141,6 +142,66 @@ def _validate_positive_finite(value: float, name: str) -> None:
 def _new_sandbox_name() -> str:
     """Generate a unique sandbox name, ``airflow-sandbox-`` prefixed for correlation and cleanup."""
     return f"airflow-sandbox-{uuid.uuid4().hex[:12]}"
+
+
+def _reject_bare_string(value: object, *, field: str, items: str) -> None:
+    """
+    Refuse a ``str`` where a ``Sequence[str]`` was meant.
+
+    A str is a Sequence[str], so it would otherwise be read one character at a time: a
+    name without dots would pass every character check and then allow nothing at all.
+    """
+    if isinstance(value, str):
+        raise SandboxTerminalError(
+            f"SandboxSpec.{field} must be a sequence of {items}, not one string: "
+            f"{value!r} would be read a character at a time. Wrap it in a list."
+        )
+
+
+def _normalise_cidrs(allow_egress_to_cidrs: Sequence[str], *, backend: str, rationale: str) -> list[str]:
+    """
+    Check that every entry is an IPv4 address range, or refuse the spec.
+
+    Entries are normalised to canonical CIDR form: a bare address becomes a ``/32``, and a
+    range with host bits set, such as ``10.0.0.1/8``, is refused rather than silently
+    widened to the network it sits in, since that is not what was written.
+
+    :param allow_egress_to_cidrs: The value of :attr:`SandboxSpec.allow_egress_to_cidrs`.
+    :param backend: Name of the backend, used in the error message.
+    :param rationale: Why this backend cannot be handed an unchecked entry.
+    """
+    _reject_bare_string(allow_egress_to_cidrs, field="allow_egress_to_cidrs", items="CIDR ranges")
+    normalised: list[str] = []
+    rejected: list[object] = []
+    for entry in allow_egress_to_cidrs:
+        try:
+            network = ipaddress.ip_network(entry.strip(), strict=True) if isinstance(entry, str) else None
+        except ValueError:
+            network = None
+        # SandboxSpec defines the field as IPv4. Modal refuses IPv6 at create ("Network
+        # access allowlist does not support IPv6 CIDRs", measured 2026-09-22) and its
+        # sandboxes have no IPv6 route.
+        if network is None or network.version == 6:
+            rejected.append(entry)
+            continue
+        if network.prefixlen == 0:
+            # 0.0.0.0/0 allows every address, which is an open network wearing an
+            # allowlist's clothes. Say so rather than provisioning one.
+            raise SandboxTerminalError(
+                f"SandboxSpec.allow_egress_to_cidrs contains {entry!r}, which matches every "
+                "address and so restricts nothing. Pass SandboxSpec(block_network=False) to "
+                "ask for an open network explicitly, or list the ranges you mean."
+            )
+        normalised.append(str(network))
+    if rejected:
+        raise SandboxTerminalError(
+            "SandboxSpec.allow_egress_to_cidrs must contain IPv4 address ranges in CIDR "
+            f"notation, such as '203.0.113.0/24' or '203.0.113.7/32', because {rationale}. "
+            f"These entries are not: {rejected}. A hostname belongs in allow_egress_to; a range "
+            "with host bits set, such as '203.0.113.1/24', must be written as the network it "
+            f"means; and {backend}'s allowlist does not support IPv6."
+        )
+    return normalised
 
 
 @dataclass(frozen=True)
