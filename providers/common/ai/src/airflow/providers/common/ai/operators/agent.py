@@ -1178,7 +1178,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
             is not None
         ):
             subject = f"the {type(sandbox).__name__} capability, which creates a new sandbox for each run,"
-            fix = " attach that capability to an existing sandbox,"
+            fix = " pass a message_history whose last response names an existing sandbox,"
         else:
             return
         raise ValueError(
@@ -1825,7 +1825,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
             # when the Dag loaded; it is rendered by now. With message_history set, the sandbox
             # capability check was also left for here, where the history is known.
             if self.durable and (problem := self._durable_problem(history=self._resolve_message_history())):
-                raise ValueError(f"{problem} Or drop durable=True.")
+                raise AirflowFailException(f"{problem} Or drop durable=True.")
             self._is_durable_run = self.durable
             return
         if _contains_capability(self._declared_capabilities, AirflowDurability):
