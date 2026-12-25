@@ -75,6 +75,7 @@ from airflow.providers.common.ai.mixins.approval import (
     normalize_assigned_users,
     validate_tool_approval_timeout,
 )
+from airflow.providers.common.ai.tools._from_toolset import _DURABLE_IDENTITY
 from airflow.providers.common.ai.tools.openai_agents import _REPLAY_RETRY, _RETRY_COUNT, _RetryLimitReached
 from airflow.providers.common.ai.utils.coroutines import run_coroutine_on_thread_loop
 from airflow.providers.common.ai.utils.masking import dumps_masked, mask_secrets
@@ -598,7 +599,9 @@ def _get_durable_tool(tool: Tool, durable_run: DurableRun) -> Tool:
         if _is_inside_a_call(durable_run):
             return await invoke(ctx, arguments)
         name = f"tool:{tool.name}"
-        fingerprint = _build_tool_fingerprint(tool.name, arguments, ctx.tool_call_id)
+        fingerprint = _build_tool_fingerprint(
+            tool.name, arguments, ctx.tool_call_id, identity=getattr(tool, _DURABLE_IDENTITY, None)
+        )
         step = durable_run.claim_reserved(ctx.tool_call_id, name, kind="tool", fingerprint=fingerprint)
         if step.replayed:
             # Such a tool's result is text, so a dict is one recorded with the count it left in the
@@ -641,13 +644,16 @@ def _parse_arguments(arguments: str) -> Any:
         return arguments
 
 
-def _build_tool_fingerprint(name: str, arguments: str, call_id: str) -> str | None:
+def _build_tool_fingerprint(
+    name: str, arguments: str, call_id: str, *, identity: str | None = None
+) -> str | None:
     parsed = _parse_arguments(arguments)
     return fingerprint_tool_call(
         name,
         # As recorded model answers are masked, so a replayed call's arguments can be too.
         mask_secrets(parsed if isinstance(parsed, dict) else {"arguments": parsed}),
         call_id,
+        identity=identity,
     )
 
 
@@ -760,16 +766,22 @@ class _DurableModel(Model):
         empty, which a retry runs live without disturbing the positions after it. The steps the
         previous response reserved and no tool took are dropped.
         """
-        durable_names = {tool.name for tool in tools if getattr(tool, _DURABLE_MARKER, False)}
+        identities = {
+            tool.name: getattr(tool, _DURABLE_IDENTITY, None)
+            for tool in tools
+            if getattr(tool, _DURABLE_MARKER, False)
+        }
         self.durable_run.reserve(
             [
                 (
                     item.call_id,
                     f"tool:{item.name}",
-                    _build_tool_fingerprint(item.name, item.arguments, item.call_id),
+                    _build_tool_fingerprint(
+                        item.name, item.arguments, item.call_id, identity=identities[item.name]
+                    ),
                 )
                 for item in response.output
-                if isinstance(item, ResponseFunctionToolCall) and item.name in durable_names
+                if isinstance(item, ResponseFunctionToolCall) and item.name in identities
             ],
             kind="tool",
         )

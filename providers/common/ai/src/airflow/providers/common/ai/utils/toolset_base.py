@@ -224,6 +224,11 @@ class AirflowToolset(AbstractToolset[Any]):
     # run again on every attempt; see :ref:`durable-execution`.
     replayable: bool = True
 
+    @property
+    def _durable_identity(self) -> str | None:
+        """What the calls act on, if a recorded result must not replay once that changes."""
+        return None
+
     def _get_tool_max_retries(self, ctx: RunContext[Any]) -> int:
         """
         Return how many times the model may correct a failed call to this toolset's tools.

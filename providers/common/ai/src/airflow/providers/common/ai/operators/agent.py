@@ -756,16 +756,17 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         running it again. ``None`` (default) turns it on on Airflow 3.3+ for a task that
         can retry (``retries`` above 0, or from Airflow 3.4 a ``retry_policy``), and off for
         any other task. It also turns it off, with the reason in the task log, where it cannot
-        apply: a ``SandboxToolset``, a capability that creates a sandbox for each run (such as
-        pydantic-ai-harness's ``DockerContainer``), an ``MCPToolset`` without an ``id``, a toolset
-        without an ``id`` inside a combined or wrapper capability or built by a ``Toolset`` capability, a
-        capability pydantic-ai refuses to run durably (``Capability(toolsets=...)`` with a
-        toolset without an ``id`` among them), a ``ModelFallback`` or a capability that selects
+        apply: a ``SandboxToolset`` that provisions its own sandbox, a capability that creates a
+        sandbox for each run (such as pydantic-ai-harness's ``DockerContainer``), an ``MCPToolset``
+        without an ``id``, a toolset without an ``id`` inside a combined or wrapper capability or
+        built by a ``Toolset`` capability, a capability pydantic-ai refuses to run durably
+        (``Capability(toolsets=...)`` with a toolset without an ``id`` among them), a
+        ``ModelFallback`` or a capability that selects
         the model for each request (``SelectModel``), or a context with no task state store; and
         it leaves the journal to an ``AirflowDurability`` capability passed in ``capabilities``.
         That capability journals whatever ``durable`` is, so the operator refuses it together
-        with a ``SandboxToolset`` or a capability that creates a sandbox for each run on a task
-        that can retry.
+        with a ``SandboxToolset`` that provisions its own sandbox or a capability that creates a
+        sandbox for each run on a task that can retry.
         If the Dag changed between attempts so that the default now turns it off, and an
         earlier attempt started an agent run, the task fails instead of running the agent live,
         since its journal may hold steps, such as tool calls, that a live run would repeat; pass
@@ -803,10 +804,11 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         capability (:ref:`durable-toolset-ids`). A tool with the metadata
         ``{"airflow": False}`` runs again on every attempt instead of replaying
         (:ref:`durable-tool-opt-out`).
-        ``durable=True`` cannot be combined with a ``SandboxToolset`` (raises), attached or
-        not: a replayed tool result describes a workspace state the replay did
-        not reproduce, and the first call that misses the cache runs against
-        whatever the sandbox holds now. A capability that creates a sandbox for each run is refused
+        ``durable=True`` cannot be combined with a ``SandboxToolset`` that provisions its own
+        sandbox (raises): a replayed tool result describes a workspace state the replay did
+        not reproduce, and the retry's sandbox is empty. One attached to a sandbox another task
+        owns (``attach_to``) is fine; a retry handed a different sandbox runs its sandbox calls
+        again there. A capability that creates a sandbox for each run is refused
         too, since the retry gets another, empty one. With a pydantic-ai-harness ``CodeMode``
         capability, a retry runs each ``run_code`` snippet again and replays the
         tool calls it makes; ``CodeMode``'s ``eager`` and ``speculate`` options are
@@ -1119,9 +1121,10 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         Say why this task's agent cannot run durably, or return ``None``.
 
         ``durable=True`` raises it when the Dag loads; the default turns durable execution off
-        and logs it when the task runs. A ``SandboxToolset`` is refused, attached or not: a
-        replayed tool result is not executed again, so a replayed ``write_file`` leaves no file
-        behind and the first call that is not replayed runs against whatever the sandbox holds.
+        and logs it when the task runs. A ``SandboxToolset`` that provisions its own sandbox is
+        refused: a replayed tool result is not executed again, so a replayed ``write_file`` leaves no
+        file behind and the first call that is not replayed runs in another, empty sandbox. An
+        attached one is accepted, since the retry reaches the same sandbox.
         The toolset is looked for inside wrappers, combinations and every capability's toolset;
         one resolved per run from a callable cannot be inspected here. A capability that creates a
         sandbox for each run, such as the pydantic-ai-harness ones, is refused for the same reason:
@@ -1129,7 +1132,7 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
         It is not refused when the last response in ``history`` names an existing sandbox, which
         the run continues in; ``check_workspace=False`` leaves that check out while the history is not yet known.
         """
-        if self._durable_sandbox_toolsets():
+        if self._has_durable_sandbox_of_its_own():
             return (
                 "durable execution cannot be used with a SandboxToolset: cached tool results would be "
                 "replayed without touching the sandbox, so the workspace would not match the "
@@ -1159,12 +1162,13 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
 
         The capability journals whatever ``durable`` is, so a retry replays the sandbox tool calls
         without running them. The sandboxes counted are the ones ``_durable_problem`` refuses:
-        every ``SandboxToolset``, and a capability that creates a sandbox for each run.
+        a ``SandboxToolset`` that provisions its own, and a capability that creates a sandbox for
+        each run.
         """
         if not _contains_capability(self._declared_capabilities, AirflowDurability) or not self._can_retry():
             return
         fix = ""
-        if self._durable_sandbox_toolsets():
+        if self._has_durable_sandbox_of_its_own():
             subject = "a SandboxToolset"
         elif (
             check_workspace
@@ -1332,6 +1336,12 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
             if isinstance(toolset, AbstractToolset):
                 toolsets.append(toolset)
         return _sandboxes_in(toolsets)
+
+    def _has_durable_sandbox_of_its_own(self) -> bool:
+        """Whether any of ``_durable_sandbox_toolsets`` provisions its sandbox instead of attaching."""
+        # Not ``attach_to is None``: a handle that rendered to nothing is still attach mode,
+        # and the toolset says what is wrong with it.
+        return any(not sandbox._attach_mode for sandbox in self._durable_sandbox_toolsets())
 
     def _do_render_template_fields(
         self,

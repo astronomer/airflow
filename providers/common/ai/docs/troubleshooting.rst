@@ -160,14 +160,14 @@ as a task failure.
     ``capabilities`` would record every step twice. Drop one of them.
 
 ``an AirflowDurability capability passed in capabilities cannot be used with ... on a task that can retry``
-    The message names the sandbox: a ``SandboxToolset``, or a capability that creates a new
-    sandbox for each run. The ``AirflowDurability`` capability journals whatever ``durable``
-    is, so a retry would replay the recorded sandbox commands without running them. Remove
-    the ``AirflowDurability`` capability, or set ``retries=0`` with no ``retry_policy``. For a
-    capability that creates a sandbox, a ``message_history`` whose last response names an
-    existing sandbox also works; a ``SandboxToolset`` is refused even when attached. A
-    templated ``agent_params`` or a ``message_history`` is only known when the task runs, so
-    the error can also surface there. See :ref:`sandbox-harness`.
+    The message names the sandbox: a ``SandboxToolset`` that provisions its own, or a
+    capability that creates a new sandbox for each run. The ``AirflowDurability`` capability
+    journals whatever ``durable`` is, so a retry would replay the recorded sandbox commands
+    without running them. Remove the ``AirflowDurability`` capability, or set ``retries=0`` with
+    no ``retry_policy``. For a capability that creates a sandbox, a ``message_history`` whose
+    last response names an existing sandbox also works; a ``SandboxToolset`` with ``attach_to``
+    is not refused. A templated ``agent_params`` or a ``message_history`` is only known when the
+    task runs, so the error can also surface there. See :ref:`sandbox-harness`.
 
 ``... does not support decision_policy yet``
     Only ``LLMOperator`` and ``LLMBranchOperator`` honor a ``DecisionPolicy`` with a

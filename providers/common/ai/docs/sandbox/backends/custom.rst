@@ -92,4 +92,6 @@ under ``EXPIRES_AT_TAG``, and the network policy under ``NETWORK_TAG`` using
 backend set metadata too, make your reserved keys overwrite theirs. Stamping the
 working directory under ``WORKDIR_TAG`` is optional; without it the attaching
 backend asks the sandbox. The toolset shortens ``run_command`` to the remaining
-lifetime itself; a backend clamps only if its own file operations need it.
+lifetime itself; a backend clamps only if its own file operations need it. A backend that
+overrides ``attach`` should keep ``expires_at`` on the ``AttachedSandbox`` it returns:
+without it the model is told that how long the sandbox has left is not known.

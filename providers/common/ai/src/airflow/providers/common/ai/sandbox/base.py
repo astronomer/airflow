@@ -29,6 +29,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, TypeGuard
 
 from airflow.providers.common.ai.exceptions import AttemptFailingError
@@ -263,11 +264,15 @@ class AttachedSandbox:
     in which case nothing is claimed about it. ``network`` is the policy the sandbox was
     provisioned with and ``workdir`` its working directory, each ``None`` when the
     creator recorded nothing.
+
+    ``expires_at`` is the Unix time the sandbox ends at, as the creator recorded it, or
+    ``None`` when it recorded none that reads as a time.
     """
 
     remaining_lifetime: float | None
     network: SandboxSpec | None
     workdir: str | None
+    expires_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -707,7 +712,20 @@ class AttachableSandboxBackend(SandboxBackend):
             remaining_lifetime=self._remaining(tags.get(EXPIRES_AT_TAG)),
             network=self._stamped_network(sandbox, tags.get(NETWORK_TAG)),
             workdir=tags.get(WORKDIR_TAG) or None,
+            expires_at=self._stamped_expiry(tags.get(EXPIRES_AT_TAG)),
         )
+
+    @staticmethod
+    def _stamped_expiry(value: str | None) -> float | None:
+        if value is None:
+            return None
+        try:
+            expires_at = float(value)
+            # Refuses what is not a date, such as ``nan`` or a time in milliseconds.
+            datetime.fromtimestamp(expires_at, tz=UTC)
+        except (ValueError, OverflowError, OSError):
+            return None
+        return expires_at
 
     @staticmethod
     def _stamped_network(sandbox: str, value: str | None) -> SandboxSpec | None:

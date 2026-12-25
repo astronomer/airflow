@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple, Self
 
 from fsspec.implementations.local import LocalFileSystem
@@ -503,6 +504,11 @@ class SandboxToolset(ToolPrefixMixin, AirflowToolset):
     def id(self) -> str:
         return f"sandbox-{self._backend.name}{self._get_tool_prefix_id_suffix()}"
 
+    @property
+    def _durable_identity(self) -> str | None:
+        # The same call on another sandbox is another call: its files are not in this one.
+        return self.attach_to if self._attach_mode else None
+
     def _base_name(self, tool_name: str) -> str | None:
         base = self._find_base_tool_name(tool_name)
         return base if base in _SCHEMAS else None
@@ -670,7 +676,7 @@ class SandboxToolset(ToolPrefixMixin, AirflowToolset):
         self._holder = holder
         remaining = attached.remaining_lifetime
         self._expires_at = None if remaining is None else time.monotonic() + remaining
-        self._attach_note = self._describe_attached(attached.network, remaining)
+        self._attach_note = self._describe_attached(attached.network, attached.expires_at)
         log.info(
             "Attached to sandbox %s on backend %s as %s; %s of its lifetime remain",
             handle,
@@ -680,7 +686,7 @@ class SandboxToolset(ToolPrefixMixin, AirflowToolset):
         )
 
     @classmethod
-    def _describe_attached(cls, network: SandboxSpec | None, remaining_lifetime: float | None) -> str:
+    def _describe_attached(cls, network: SandboxSpec | None, expires_at: float | None) -> str:
         whose = (
             "This sandbox was set up by an earlier task, and your files stay in it after this run "
             "for a later task to collect."
@@ -690,14 +696,12 @@ class SandboxToolset(ToolPrefixMixin, AirflowToolset):
             if network is not None
             else "Its network access is whatever the task that set it up allowed; test before relying on it."
         )
-        if remaining_lifetime is None:
-            clock = "How long it has left is not known."
-        elif remaining_lifetime < 60:
-            clock = "Under a minute of its lifetime remained when this run began, so finish up."
+        if expires_at is not None:
+            # A date and not the time left, which would differ on a retry and stop durable replay.
+            ends = datetime.fromtimestamp(expires_at, tz=UTC)
+            clock = f"Its lifetime ends at {ends:%Y-%m-%d %H:%M} UTC; run date -u to compare."
         else:
-            minutes = round(remaining_lifetime / 60)
-            unit = "minute" if minutes == 1 else "minutes"
-            clock = f"About {minutes} {unit} of its lifetime remained when this run began."
+            clock = "How long it has left is not known."
         return f"{whose} {policy} {clock}"
 
     @property
