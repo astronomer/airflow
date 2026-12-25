@@ -165,8 +165,9 @@ reason, in these cases:
   does not change either sandbox rule: durable execution stays off, and ``durable=True`` is
   refused, even when every tool that uses the sandbox has ``{"airflow": False}``.
   When the last response in ``message_history`` names an existing sandbox, the run continues
-  in it, so durable execution stays on. With ``message_history`` set, ``durable=True`` refuses such a
-  capability when the task runs rather than when the Dag loads.
+  in it, so durable execution stays on. With ``message_history`` set, or a templated
+  ``agent_params`` that carries the capability, ``durable=True`` refuses such a capability when the
+  task runs rather than when the Dag loads, and the task is not retried.
 - A toolset durable replay has no name for (:ref:`durable-toolset-ids`): a pydantic-ai
   ``MCPToolset`` without an ``id``, a ``functools.partial`` or other callable without a
   ``__qualname__`` that builds a toolset per run, or two toolsets that share an id.
@@ -204,7 +205,9 @@ reason, in these cases:
 - A context with no task state store, such as one a unit test builds by hand.
 
 ``durable=True`` refuses the first four with a ``ValueError`` when the Dag loads, except that a
-capability that creates a sandbox is checked when the task runs if ``message_history`` is set.
+capability that creates a sandbox is checked when the task runs if ``message_history`` is set or
+only a templated ``agent_params`` carries it. A ``durable=True`` refusal deferred to run time for
+either reason fails the task without retrying.
 
 The default decides this at the start of every attempt, for every case above except an agent
 pydantic-ai refuses once its run has started (that case has its own rule) and a missing task
