@@ -488,7 +488,7 @@ A single string, as in ``Asset("s3://bucket/orders")``, is used as both the name
 
 To fix this, use the same name and URI in both places. If the two are meant to be different assets, give the asset added through the alias a name and URI that no other asset uses; it then does not trigger ``consume_orders``.
 
-When an asset is skipped, the task still succeeds, but Airflow does not create the asset or record an event for it, so it does not trigger Dags scheduled on the alias. The reason is not in the task log. To see it, open the task instance in the UI and select the **Audit Log** tab, or check the API server log. The audit log event is named ``alias asset event skipped``, which you can filter on. With the default roles of the FAB auth manager, only Admin can read audit logs, so you might see the tab but not the entry. In that case, ask an administrator to look it up.
+When an asset is skipped, the task still succeeds, but Airflow does not create the asset or record an event for it, so it does not trigger Dags scheduled on the alias or on the skipped asset itself (same name and URI). The reason is not in the task log. To see it, open the task instance in the UI and select the **Audit Log** tab, or check the API server log. The audit log event is named ``alias asset event skipped``, which you can filter on. With the default roles of the FAB auth manager, only Admin can read audit logs, so you might see the tab but not the entry. In that case, ask an administrator to look it up.
 
 Fetching information from previously emitted asset events through resolved asset aliases
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
