@@ -53,7 +53,12 @@ except ImportError as e:
 
 from airflow.providers.common.ai.observability import _content_capture_enabled
 from airflow.providers.common.ai.tools import AirflowTool, ToolCallError, _collect_tools
-from airflow.providers.common.ai.tools._from_toolset import retry_count_restorer, tool_call_scope
+from airflow.providers.common.ai.tools._from_toolset import (
+    _DURABLE_IDENTITY,
+    get_durable_identity,
+    retry_count_restorer,
+    tool_call_scope,
+)
 from airflow.providers.common.ai.tools.tracing import _task_identity
 from airflow.providers.common.ai.utils.masking import dumps_masked, mask_secrets
 from airflow.providers.common.ai.utils.tool_definition import serialize_for_llm
@@ -216,6 +221,7 @@ def _to_function_tool(tool: AirflowTool) -> FunctionTool:
         strict_json_schema=False,
     )
     setattr(function_tool, _REPLAY_RETRY, replay_retry)
+    setattr(function_tool, _DURABLE_IDENTITY, get_durable_identity(tool))
     return function_tool
 
 

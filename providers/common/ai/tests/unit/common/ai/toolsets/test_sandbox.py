@@ -44,6 +44,7 @@ from airflow.providers.common.ai.sandbox.base import (
     NETWORK_TAG,
     OWNER_TAG,
     AttachableSandboxBackend,
+    AttachedSandbox,
     SandboxBackend,
     SandboxError,
     SandboxExecResult,
@@ -53,6 +54,7 @@ from airflow.providers.common.ai.sandbox.base import (
     encode_network_policy,
 )
 from airflow.providers.common.ai.tools import ToolCallError
+from airflow.providers.common.ai.tools._from_toolset import get_durable_identity, resolve_airflow_tools
 from airflow.providers.common.ai.toolsets import sandbox as sandbox_module
 from airflow.providers.common.ai.toolsets.sandbox import (
     SandboxToolset,
@@ -1718,7 +1720,7 @@ class TestAttachMode:
         assert "set up by an earlier task" in description
         assert "for a later task to collect" in description
         assert "NO network access" in description
-        assert "About 30 minutes of its lifetime remained when this run began" in description
+        assert "Its lifetime ends at 1970-01-12 14:16 UTC; run date -u to compare." in description
 
     @pytest.mark.asyncio
     async def test_the_note_does_not_change_between_steps(self):
@@ -1739,13 +1741,9 @@ class TestAttachMode:
     @pytest.mark.parametrize(
         ("tags", "expected"),
         [
-            pytest.param({}, "How long it has left is not known", id="no_expiry"),
-            pytest.param({EXPIRES_AT_TAG: "0"}, "Under a minute", id="expired"),
-            pytest.param({EXPIRES_AT_TAG: str(1_000_000 + 59)}, "Under a minute", id="fifty_nine_seconds"),
-            pytest.param(
-                {EXPIRES_AT_TAG: str(1_000_000 + 75)}, "About 1 minute of", id="seventy_five_seconds"
-            ),
-            pytest.param({EXPIRES_AT_TAG: str(1_000_000 + 150)}, "About 2 minutes", id="two_and_a_half"),
+            pytest.param({}, "How long it has left is not known.", id="no_expiry"),
+            pytest.param({EXPIRES_AT_TAG: "soon"}, "How long it has left is not known.", id="unreadable"),
+            pytest.param({EXPIRES_AT_TAG: "0"}, "Its lifetime ends at 1970-01-01 00:00 UTC", id="expired"),
         ],
     )
     async def test_the_note_is_honest_about_the_clock(self, tags, expected):
@@ -1757,6 +1755,22 @@ class TestAttachMode:
                 description = (await ts.get_tools(_ctx()))["run_command"].tool_def.description
 
         assert expected in description
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("remaining", [0, 150])
+    async def test_a_backend_that_reports_only_the_time_left_gets_no_time_in_the_note(self, remaining):
+        # The time left differs on a retry, which would stop durable replay.
+        class CountdownBackend(_AttachableRecordingBackend):
+            def attach(self, sandbox, *, owner, holder):
+                return AttachedSandbox(remaining_lifetime=remaining, network=None, workdir=None)
+
+        ts = SandboxToolset(CountdownBackend(tags=_owned()), attach_to="sb-1", owner="me")
+
+        async with ts:
+            description = (await ts.get_tools(_ctx()))["run_command"].tool_def.description
+
+        assert "How long it has left is not known." in description
+        assert "minute" not in description
 
     @pytest.mark.asyncio
     async def test_without_a_network_stamp_the_note_admits_it_does_not_know(self):
@@ -1884,6 +1898,31 @@ class TestOutsideAnAgentRun:
 
         with pytest.raises(ToolCallError, match="not open"):
             asyncio.run(run_command.call({"command": "ls"}))
+
+
+@pytest.mark.parametrize(
+    ("attach_to", "wrap", "identity"),
+    [
+        pytest.param("sb-1", lambda ts: ts, "sb-1", id="direct"),
+        pytest.param("sb-1", lambda ts: ts.prefixed("box"), "sb-1", id="prefixed"),
+        pytest.param("sb-1", lambda ts: ts.filtered(lambda ctx, tool: True), "sb-1", id="filtered"),
+        pytest.param("sb-1", lambda ts: ts.renamed({"sh": "run_command"}), "sb-1", id="renamed"),
+        pytest.param(
+            "sb-1", lambda ts: ts.prefixed("box").filtered(lambda ctx, tool: True), "sb-1", id="stacked"
+        ),
+        pytest.param(None, lambda ts: ts, None, id="its-own"),
+    ],
+)
+def test_the_tools_for_other_frameworks_carry_an_attached_handle_for_durable_replay(
+    attach_to, wrap, identity
+):
+    backend = _AttachableRecordingBackend(tags=_owned())
+    owner = "me" if attach_to else None
+
+    with SandboxToolset(backend, attach_to=attach_to, owner=owner) as sandbox:
+        identities = {get_durable_identity(tool) for tool in resolve_airflow_tools(wrap(sandbox))}
+
+    assert identities == {identity}
 
 
 class TestInsideAPydanticAIRun:

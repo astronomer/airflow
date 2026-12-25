@@ -496,6 +496,17 @@ class TestToolCallFingerprint:
             "t", {"b": 2, "a": 1}, "id1"
         )
 
+    def test_changes_with_identity(self):
+        assert fingerprint_tool_call("t", {}, "id1", identity="sb-1") != fingerprint_tool_call(
+            "t", {}, "id1", identity="sb-2"
+        )
+
+    def test_without_identity_hashes_as_before(self):
+        # The digest recorded before ``identity`` existed, so journals of other tools still replay.
+        assert fingerprint_tool_call("t", {"a": 1}, "id1", identity=None) == _digest(
+            {"name": "t", "args": {"a": 1}, "tool_call_id": "id1"}
+        )
+
 
 class TestPydanticNativeValues:
     """Values that are not JSON types but hash the same on every attempt must still fingerprint.

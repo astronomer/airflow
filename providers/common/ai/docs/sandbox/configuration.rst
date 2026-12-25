@@ -658,9 +658,9 @@ attached sandbox still has the earlier attempt's files. ``AgentOperator`` refuse
 features that would assume otherwise when the Dag is parsed; the ``durable=True`` and
 ``AirflowDurability`` checks below run again when the task runs, for what only a templated
 value or the message history reveals. It cannot see a toolset built per run from a
-callable, so check that case yourself. ``durable=True`` is refused with any
-``SandboxToolset`` (under the default, the operator turns durable execution off for that
-task and logs why instead):
+callable, so check that case yourself. ``durable=True`` is refused with a
+``SandboxToolset`` that creates its own sandbox (under the default, the operator turns durable
+execution off for that task and logs why instead):
 
 .. code-block:: text
 
@@ -669,7 +669,7 @@ task and logs why instead):
     match the transcript. Move the sandbox work into its own task. Or drop durable=True.
 
 An ``AirflowDurability`` capability you pass in ``capabilities`` journals whatever
-``durable`` is, so it is also refused with any ``SandboxToolset`` on a task that can retry
+``durable`` is, so it is also refused with such a ``SandboxToolset`` on a task that can retry
 (``retries`` above 0, or from Airflow 3.4 a ``retry_policy``): a retry would replay the
 recorded commands without running them, while the sandbox it gets can be a new, empty one.
 

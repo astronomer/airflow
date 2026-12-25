@@ -31,6 +31,7 @@ import httpx2
 import jinja2
 import pytest
 import structlog
+import time_machine
 
 pytest.importorskip("agents")
 
@@ -69,9 +70,11 @@ from airflow.providers.common.ai.durable.openai_agents import (
     run_durably_sync,
 )
 from airflow.providers.common.ai.exceptions import DurableJournalError, UnsupportedToolDeferralError
+from airflow.providers.common.ai.sandbox.base import EXPIRES_AT_TAG, OWNER_TAG
 from airflow.providers.common.ai.tools import AirflowTool, ToolCallError, ToolResult
 from airflow.providers.common.ai.tools._from_toolset import airflow_tools_from_toolset
 from airflow.providers.common.ai.tools.openai_agents import AirflowTools
+from airflow.providers.common.ai.toolsets.sandbox import SandboxToolset
 from airflow.providers.common.ai.utils.coroutines import run_coroutine_on_thread_loop
 from airflow.providers.common.ai.utils.notifiers import render_notifiers
 from airflow.providers.standard.operators.hitl import request_input
@@ -83,6 +86,7 @@ from airflow.utils.state import TaskInstanceState
 
 from unit.common.ai.durable.memory_storage import MemoryStorage
 from unit.common.ai.notifiers import RecordingNotifier
+from unit.common.ai.sandbox.fake_tags import CommandRecordingBackend
 
 # run_durably_sync keeps the thread's event loop open; close it after each test.
 pytestmark = pytest.mark.usefixtures("close_thread_event_loop")
@@ -110,7 +114,9 @@ class _ScriptedModel(Model):
         call_id_prefix: str = "call",
         fresh_call_ids: bool = False,
         value_prefix: str = "k",
+        tool_name: str = "lookup",
     ) -> None:
+        self.tool_name = tool_name
         self.lookups = lookups
         self.value_prefix = value_prefix
         self.call_id_prefix = call_id_prefix
@@ -141,7 +147,7 @@ class _ScriptedModel(Model):
                     # A real model gives every call it makes a new id.
                     call_id=f"{self.call_id_prefix}-{len(outputs)}"
                     + (f"-r{self.calls}" if self.fresh_call_ids else ""),
-                    name="lookup",
+                    name=self.tool_name,
                     arguments=json.dumps({self.argument: f"{self.value_prefix}{len(outputs)}"}),
                     type="function_call",
                 )
@@ -400,6 +406,38 @@ def _attempt(
 
 
 class TestRunDurably:
+    @pytest.mark.parametrize(
+        ("second_handle", "rerun"),
+        [
+            pytest.param("sb-1", [], id="same-sandbox-replays"),
+            pytest.param("sb-2", [("sb-2", "k0")], id="another-sandbox-runs-again"),
+        ],
+    )
+    def test_a_call_in_an_attached_sandbox_replays_only_for_that_sandbox(self, second_handle, rerun):
+        storage = MemoryStorage()
+        tags = {OWNER_TAG: "me", EXPIRES_AT_TAG: "1003600"}
+        backend = CommandRecordingBackend(tags={"sb-1": dict(tags), "sb-2": dict(tags)})
+
+        def attempt(handle: str, model: _ScriptedModel) -> None:
+            with SandboxToolset(backend, attach_to=handle, owner="me") as sandbox:
+                agent = Agent(name="analyst", model=model, tools=AirflowTools(sandbox))
+                with journal_scope(DurableJournal(storage, clean_up_after_run=True)):
+                    run_durably_sync(agent, "go", run_config=NO_TRACING)
+
+        with time_machine.travel(1_000_000, tick=False) as traveller:
+            first = _ScriptedModel(tool_name="run_command", argument="command", fail_on_answer=True)
+            with pytest.raises(RuntimeError, match="worker lost"):
+                attempt("sb-1", first)
+            # The model request and the call, in the positions reserved for them.
+            assert [step["name"] for step in storage.steps()][1:] == ["tool:run_command"]
+            assert [build_step_key(0, n) in storage.entries for n in range(3)] == [True, True, False]
+            traveller.shift(300)
+            retry_model = _ScriptedModel(tool_name="run_command", argument="command")
+            attempt(second_handle, retry_model)
+
+        assert backend.commands == [("sb-1", "k0"), *rerun]
+        assert retry_model.calls == 1
+
     def test_a_retry_replays_the_calls_the_failed_attempt_completed(self):
         storage, tool = MemoryStorage(), _CountingTool()
         with pytest.raises(RuntimeError, match="worker lost"):

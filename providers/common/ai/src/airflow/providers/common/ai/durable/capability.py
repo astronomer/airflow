@@ -752,7 +752,12 @@ class _JournaledToolset(WrapperToolset[Any]):
         step = _claim_tool_call(
             active,
             f"{self.durability.name}__airflow_toolset__{leaf.id or type(leaf).__name__}.call_tool:{name}",
-            fingerprint_tool_call(name, tool_args, ctx.tool_call_id),
+            fingerprint_tool_call(
+                name,
+                tool_args,
+                ctx.tool_call_id,
+                identity=leaf._durable_identity if isinstance(leaf, AirflowToolset) else None,
+            ),
             valid_payload=_is_journaled_tool_payload,
             # A toolset whose calls act on a system Airflow cannot observe, such as a managed
             # agent, runs them again on every attempt, and so does a tool opted out by its metadata.

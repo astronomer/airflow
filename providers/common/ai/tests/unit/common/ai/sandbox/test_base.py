@@ -528,6 +528,27 @@ class TestAttachablePolicy:
 
         assert backend.attach("sb", owner="o", holder="h").remaining_lifetime is None
 
+    def test_the_stamped_expiry_is_reported_as_recorded(self):
+        backend = TaggedBackend({"sb": {OWNER_TAG: "o", EXPIRES_AT_TAG: "1000600"}})
+
+        assert backend.attach("sb", owner="o", holder="h").expires_at == 1_000_600.0
+
+    @pytest.mark.parametrize(
+        "stamp",
+        [
+            pytest.param(None, id="none"),
+            pytest.param("soon", id="not_a_number"),
+            pytest.param("nan", id="nan"),
+            pytest.param("inf", id="infinite"),
+            pytest.param("1766660000000", id="milliseconds"),
+        ],
+    )
+    def test_a_stamp_that_is_not_a_time_is_reported_as_no_expiry(self, stamp):
+        tags = {OWNER_TAG: "o"} if stamp is None else {OWNER_TAG: "o", EXPIRES_AT_TAG: stamp}
+        backend = TaggedBackend({"sb": tags})
+
+        assert backend.attach("sb", owner="o", holder="h").expires_at is None
+
     def test_the_network_policy_comes_back_as_a_spec(self):
         stamped = encode_network_policy(SandboxSpec(allow_egress_to_cidrs=["203.0.113.7/32"]))
         backend = TaggedBackend({"sb": {OWNER_TAG: "o", NETWORK_TAG: stamped}})

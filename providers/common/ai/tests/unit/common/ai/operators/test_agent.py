@@ -36,6 +36,7 @@ from uuid import UUID
 
 import jinja2.nativetypes
 import pytest
+import time_machine
 from jinja2 import TemplateError
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolOutput
@@ -106,11 +107,11 @@ from airflow.providers.common.ai.operators.agent import (
 )
 from airflow.providers.common.ai.operators.llm import LLMOperator
 from airflow.providers.common.ai.sandbox.base import (
+    EXPIRES_AT_TAG,
     HOLDER_TAG,
     OWNER_TAG,
     AttachableSandboxBackend,
     SandboxBackend,
-    SandboxExecResult,
     SandboxSpec,
     SandboxTerminalError,
 )
@@ -161,7 +162,7 @@ from unit.common.ai.durable.skill_scripts import load_run_then_answer, write_cou
 from unit.common.ai.durable.test_capability import Calls
 from unit.common.ai.notifiers import RecordingNotifier
 from unit.common.ai.sandbox.fake_network import refuse_open_network
-from unit.common.ai.sandbox.fake_tags import TaggedBackend
+from unit.common.ai.sandbox.fake_tags import CommandRecordingBackend
 from unit.common.ai.skills_xcom_parts import GET_CONTEXT, FakeTaskInstance
 from unit.common.ai.sqlite_connection import create_orders_table, sqlite_connection
 from unit.common.ai.tool_parts import is_tool_retry
@@ -3494,20 +3495,6 @@ def _attached_sandbox_toolset(handle="sb-1"):
     return SandboxToolset(_AttachableNoopBackend(), attach_to=handle)
 
 
-class _AttachedRunBackend(TaggedBackend):
-    """Runs commands against the handle it was given; create and destroy still raise."""
-
-    name = "attached-run"
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.commands: list[tuple[str, str]] = []
-
-    def run_command(self, sandbox, command, *, timeout, max_output_bytes):
-        self.commands.append((sandbox, command))
-        return SandboxExecResult(exit_code=0, stdout="ok\n", stderr="")
-
-
 class _Box(WorkspaceBackend):
     """A sandbox in memory, created on its first use as the pydantic-ai-harness ones are."""
 
@@ -3884,12 +3871,28 @@ class TestAgentOperatorSandboxContinuityGuards:
 
         assert op._supports_tool_approval() is supported
 
-    def test_durable_is_refused_even_with_an_attached_sandbox(self):
-        # Replay does not re-execute the tool, so the workspace would not move with the
-        # transcript; a cached write_file on a retry leaves no file behind.
+    @pytest.mark.parametrize(
+        "toolsets",
+        [
+            pytest.param([_attached_sandbox_toolset()], id="direct"),
+            pytest.param([_attached_sandbox_toolset().prefixed("box")], id="prefixed"),
+            pytest.param([_attached_sandbox_toolset(TEMPLATE)], id="templated"),
+        ],
+    )
+    def test_durable_is_accepted_with_an_attached_sandbox(self, toolsets):
+        # The retry reaches the same sandbox, so it finds what the replayed calls wrote.
+        op = AgentOperator(task_id="t", prompt="p", llm_conn_id="c", durable=True, toolsets=toolsets)
+
+        assert op.durable is True
+
+    def test_durable_is_refused_while_any_sandbox_toolset_provisions_its_own(self):
         with pytest.raises(ValueError, match="durable execution cannot be used with a SandboxToolset"):
             AgentOperator(
-                task_id="t", prompt="p", llm_conn_id="c", durable=True, toolsets=[_attached_sandbox_toolset()]
+                task_id="t",
+                prompt="p",
+                llm_conn_id="c",
+                durable=True,
+                toolsets=[_attached_sandbox_toolset(), _sandbox_toolset().prefixed("own")],
             )
 
     def test_durable_is_refused_at_run_time_for_a_sandbox_that_a_templated_agent_params_renders_to(
@@ -3958,7 +3961,7 @@ class TestAgentOperatorSandboxHandleTemplating:
         attach on enter, the command on the given handle, release on exit.
         """
 
-        backend = _AttachedRunBackend(tags={"sb-42": {OWNER_TAG: "me"}})
+        backend = CommandRecordingBackend(tags={"sb-42": {OWNER_TAG: "me"}})
         op = AgentOperator(
             task_id="t",
             prompt="p",
@@ -3977,7 +3980,7 @@ class TestAgentOperatorSandboxHandleTemplating:
         assert HOLDER_TAG not in backend.tags["sb-42"], "the run must release its claim"
 
 
-class _EnvRecordingBackend(_AttachedRunBackend):
+class _EnvRecordingBackend(CommandRecordingBackend):
     """Provisions a sandbox and keeps the spec it was asked to provision with."""
 
     name = "env-recording"
@@ -4163,12 +4166,6 @@ class TestAgentOperatorOwnDurabilityOverSandbox:
         [
             pytest.param({"toolsets": [_sandbox_toolset()]}, "a SandboxToolset", False, id="sandbox-toolset"),
             pytest.param(
-                {"toolsets": [_attached_sandbox_toolset()]},
-                "a SandboxToolset",
-                False,
-                id="attached-sandbox-toolset",
-            ),
-            pytest.param(
                 {"capabilities": [OpenSandbox(image="python:3.12-slim")]},
                 "the OpenSandbox capability",
                 True,
@@ -4189,6 +4186,13 @@ class TestAgentOperatorOwnDurabilityOverSandbox:
         suggestion = "pass a message_history whose last response names an existing sandbox"
         assert (suggestion in str(ctx.value)) is suggests_history
         assert "attach that capability" not in str(ctx.value)
+
+    def test_an_attached_sandbox_toolset_is_accepted_on_a_task_that_can_retry(self):
+        op = _own_durability_over_sandbox(toolsets=[_attached_sandbox_toolset()], retries=2)
+
+        op._decide_durable(_durable_context(None))
+
+        assert op._is_durable_run is False
 
     @pytest.mark.parametrize("sandbox", [_sandbox_toolset(), _attached_sandbox_toolset()])
     def test_durable_true_reports_that_it_attaches_the_capability_itself(self, sandbox):
@@ -4261,6 +4265,135 @@ class TestAgentOperatorOwnDurabilityOverSandbox:
         op._decide_durable(_durable_context(None))
 
         assert op._is_durable_run is False
+
+
+@pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="durable execution is on by default only from Airflow 3.3")
+class TestAgentOperatorDurableAttachedSandbox:
+    """A retry attaches to the sandbox again, so it replays what the failed attempt did there."""
+
+    @staticmethod
+    def _run_two_attempts(
+        store,
+        *,
+        remaining: int | None,
+        second_handle: str = "sb-1",
+        second_remaining: int | None = None,
+        durable: bool | None = None,
+    ) -> tuple[CommandRecordingBackend, list[int]]:
+        """
+        Run ``echo`` in the sandbox, fail, and retry five minutes later against ``second_handle``.
+
+        Return the backend and the step of each model request the retry made live.
+        """
+        tags = {OWNER_TAG: "me"}
+        if remaining is not None:
+            tags[EXPIRES_AT_TAG] = str(1_000_000 + remaining)
+        backend = CommandRecordingBackend(tags={"sb-1": dict(tags), "sb-2": dict(tags)})
+        if second_remaining is not None:
+            backend.tags["sb-2"][EXPIRES_AT_TAG] = str(1_000_000 + second_remaining)
+        fail_after_echo = [True]
+        model_steps: list[int] = []
+
+        def model_fn(messages, info):
+            step = sum(isinstance(m, ModelResponse) for m in messages)
+            model_steps.append(step)
+            if step == 1 and fail_after_echo[0]:
+                fail_after_echo[0] = False
+                raise RuntimeError("transient model failure")
+            if step == 2:
+                return ModelResponse(parts=[TextPart("done")])
+            command = "echo x >> log" if step == 0 else "cat log"
+            return ModelResponse(
+                parts=[ToolCallPart("run_command", {"command": command}, tool_call_id=f"c{step}")]
+            )
+
+        with time_machine.travel(1_000_000, tick=False) as traveller:
+            for try_number, handle in ((1, "sb-1"), (2, second_handle)):
+                op = _agent_op(
+                    model_fn,
+                    retries=2,
+                    durable=durable,
+                    toolsets=[SandboxToolset(backend, attach_to=TEMPLATE, owner="me")],
+                )
+                op.render_template_fields({"ti": _TaskInstanceWithHandle(handle)})
+                model_steps.clear()
+                with pytest.raises(RuntimeError, match="transient") if try_number == 1 else nullcontext():
+                    op.execute(context=_durable_context(store, try_number=try_number))
+                traveller.shift(300)
+
+        return backend, model_steps
+
+    @pytest.mark.parametrize(
+        "remaining",
+        [
+            pytest.param(3600, id="expiry"),
+            pytest.param(330, id="under-a-minute-on-the-retry"),
+            pytest.param(None, id="no-expiry"),
+        ],
+    )
+    @pytest.mark.parametrize("durable", [None, True])
+    def test_a_retry_in_the_same_sandbox_replays_its_commands(
+        self, task_state_store_accessor, remaining, durable
+    ):
+        backend, live_steps = self._run_two_attempts(
+            task_state_store_accessor, remaining=remaining, durable=durable
+        )
+
+        assert backend.commands == [("sb-1", "echo x >> log"), ("sb-1", "cat log")]
+        assert live_steps == [1, 2]
+
+    @pytest.mark.skipif(
+        not AIRFLOW_V_3_1_PLUS,
+        reason="caplog only supports structured assertions under structlog, from Airflow 3.1+",
+    )
+    @pytest.mark.parametrize(
+        ("second_remaining", "expected_live_steps", "position"),
+        [
+            # The request before the first sandbox call still replays.
+            pytest.param(None, [1, 2], 1, id="described-the-same"),
+            # The end time is in the tool description, so the first request differs too.
+            pytest.param(7200, [0, 1, 2], 0, id="ends-later"),
+        ],
+    )
+    def test_a_retry_handed_another_sandbox_runs_its_commands_there(
+        self, task_state_store_accessor, caplog, second_remaining, expected_live_steps, position
+    ):
+        backend, live_steps = self._run_two_attempts(
+            task_state_store_accessor,
+            remaining=3600,
+            second_handle="sb-2",
+            second_remaining=second_remaining,
+        )
+
+        assert backend.commands == [("sb-1", "echo x >> log"), ("sb-2", "echo x >> log"), ("sb-2", "cat log")]
+        assert live_steps == expected_live_steps
+        assert {
+            "event": "Durable: the run took a different path from the previous attempt; this step and "
+            "every step after it run again",
+            "log_level": "warning",
+            "position": position,
+        } in caplog
+
+    @pytest.mark.parametrize(
+        ("native", "handle", "rendered"),
+        [
+            pytest.param(False, "None", "'None'", id="default-rendering"),
+            pytest.param(True, None, "None", id="native-rendering"),
+        ],
+    )
+    def test_a_handle_that_renders_to_nothing_fails_as_it_does_without_durable(
+        self, task_state_store_accessor, native, handle, rendered
+    ):
+        with DAG(dag_id="t", schedule=None, render_template_as_native_obj=native):
+            op = _agent_op(
+                _run_ls_then_answer_done,
+                durable=True,
+                toolsets=[SandboxToolset(CommandRecordingBackend(), attach_to=TEMPLATE, owner="me")],
+            )
+        op.render_template_fields({"ti": _TaskInstanceWithHandle(handle)})
+
+        with pytest.raises(SandboxTerminalError, match=f"attach_to rendered to {rendered},"):
+            op.execute(context=_durable_context(task_state_store_accessor))
 
 
 @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="durable execution is on by default only from Airflow 3.3")

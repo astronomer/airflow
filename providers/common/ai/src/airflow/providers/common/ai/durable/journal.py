@@ -490,7 +490,7 @@ class DurableRun:
                 f"the previous attempt ran {entry.get('name')!r} here"
                 if entry.get("name") != name
                 else "the request differs from the previous attempt's (prompt, model, settings, "
-                "tools, arguments or conversation so far)"
+                "tools, the attached sandbox or its end time or network policy, arguments or conversation so far)"
             ),
         )
         return step
