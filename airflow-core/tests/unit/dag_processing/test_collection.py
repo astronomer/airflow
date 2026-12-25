@@ -400,20 +400,29 @@ class TestAssetModelOperation:
 
     @pytest.mark.usefixtures("testing_dag_bundle")
     def test_inlet_references_are_loaded_in_one_query(self, session):
-        """Re-parsing does not load the inlet references of each Dag separately."""
-        dags = []
-        for i in range(3):
-            with DAG(dag_id=f"dag_{i}", schedule=None) as dag:
-                EmptyOperator(task_id="mytask", inlets=[Asset(f"a_{i}")])
-            dags.append(LazyDeserializedDAG.from_dag(dag))
+        """Re-parsing loads all Dags' inlet references in one query and drops only the replaced one."""
+
+        def build_dag(dag_id, asset_name):
+            with DAG(dag_id=dag_id, schedule=None) as dag:
+                EmptyOperator(task_id="mytask", inlets=[Asset(asset_name)])
+            return LazyDeserializedDAG.from_dag(dag)
+
+        dags = [build_dag(f"dag_{i}", f"a_{i}") for i in range(3)]
         SerializedDAG.bulk_write_to_db("testing", None, dags, session=session)
         session.commit()
         session.expunge_all()
 
+        dags[0] = build_dag("dag_0", "b")
         with capture_orm_selects("task_inlet_asset_reference") as selects:
             SerializedDAG.bulk_write_to_db("testing", None, dags, session=session)
 
         assert len(selects) == 1
+        refs = session.execute(
+            select(TaskInletAssetReference.dag_id, AssetModel.name).join(
+                AssetModel, TaskInletAssetReference.asset_id == AssetModel.id
+            )
+        )
+        assert sorted(map(tuple, refs)) == [("dag_0", "b"), ("dag_1", "a_1"), ("dag_2", "a_2")]
 
     @pytest.mark.parametrize(
         ("is_active", "is_paused", "expected_num_triggers"),
