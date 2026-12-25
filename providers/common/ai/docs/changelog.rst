@@ -35,7 +35,7 @@ Changelog
 
   * ``durable=True`` with such a capability loaded in 1.3.0; now the Dag fails to import. When
     ``message_history`` is set, or a templated ``agent_params`` carries the capability, the
-    task fails when it runs instead.
+    task fails when it runs instead and is not retried.
   * The default now leaves durable execution off for the task. A task instance that started
     an agent run under durable execution before the upgrade and has not succeeded since, such
     as one waiting to retry or waiting for tool approval, fails with ``DurableJournalError``

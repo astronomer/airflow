@@ -3736,7 +3736,9 @@ class TestAgentOperatorSandboxContinuityGuards:
         ("history", "expectation"),
         [
             pytest.param(_BOX_HISTORY, nullcontext(), id="names-a-sandbox"),
-            pytest.param("[]", pytest.raises(ValueError, match="creates a new sandbox"), id="names-none"),
+            pytest.param(
+                "[]", pytest.raises(AirflowFailException, match="creates a new sandbox"), id="names-none"
+            ),
         ],
     )
     def test_durable_with_a_history_is_checked_when_the_task_runs(self, history, expectation):
@@ -3890,7 +3892,9 @@ class TestAgentOperatorSandboxContinuityGuards:
         )
         op.agent_params = {"toolsets": [_sandbox_toolset()]}  # what rendering the template yields
 
-        with pytest.raises(ValueError, match="durable execution cannot be used with a SandboxToolset"):
+        with pytest.raises(
+            AirflowFailException, match="durable execution cannot be used with a SandboxToolset"
+        ):
             op._decide_durable(_durable_context(task_state_store_accessor))
 
     def test_durable_runs_when_a_templated_agent_params_renders_to_something_compatible(
@@ -4146,7 +4150,7 @@ def _own_durability_over_sandbox(capabilities=(), toolsets=(), **kwargs: Any) ->
 class TestAgentOperatorOwnDurabilityOverSandbox:
     @pytest.mark.parametrize("durable", [None, False])
     @pytest.mark.parametrize(
-        ("kwargs", "subject", "can_attach_capability"),
+        ("kwargs", "subject", "suggests_history"),
         [
             pytest.param({"toolsets": [_sandbox_toolset()]}, "a SandboxToolset", False, id="sandbox-toolset"),
             pytest.param(
@@ -4169,11 +4173,13 @@ class TestAgentOperatorOwnDurabilityOverSandbox:
             ),
         ],
     )
-    def test_it_is_refused_on_a_task_that_can_retry(self, kwargs, subject, can_attach_capability, durable):
+    def test_it_is_refused_on_a_task_that_can_retry(self, kwargs, subject, suggests_history, durable):
         with pytest.raises(ValueError, match=_OWN_DURABILITY_REFUSED + subject) as ctx:
             _own_durability_over_sandbox(retries=2, durable=durable, **kwargs)
 
-        assert ("attach that capability to an existing sandbox" in str(ctx.value)) is can_attach_capability
+        suggestion = "pass a message_history whose last response names an existing sandbox"
+        assert (suggestion in str(ctx.value)) is suggests_history
+        assert "attach that capability" not in str(ctx.value)
 
     @pytest.mark.parametrize("sandbox", [_sandbox_toolset(), _attached_sandbox_toolset()])
     def test_durable_true_reports_that_it_attaches_the_capability_itself(self, sandbox):
