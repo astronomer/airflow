@@ -20,7 +20,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from airflow.providers.common.ai.sandbox.base import AttachableSandboxBackend, SandboxTerminalError
+from airflow.providers.common.ai.sandbox.base import (
+    AttachableSandboxBackend,
+    SandboxExecResult,
+    SandboxTerminalError,
+)
 
 
 class InMemoryTagStore:
@@ -61,3 +65,17 @@ class TaggedBackend(InMemoryTagStore, AttachableSandboxBackend):
 
     def destroy(self, sandbox):
         raise NotImplementedError
+
+
+class CommandRecordingBackend(TaggedBackend):
+    """Runs commands against the handle it was given; create and destroy still raise."""
+
+    name = "attached-run"
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.commands: list[tuple[str, str]] = []
+
+    def run_command(self, sandbox, command, *, timeout, max_output_bytes):
+        self.commands.append((sandbox, command))
+        return SandboxExecResult(exit_code=0, stdout="ok\n", stderr="")

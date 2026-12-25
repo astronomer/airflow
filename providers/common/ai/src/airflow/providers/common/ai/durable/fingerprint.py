@@ -629,16 +629,20 @@ def fingerprint_tool_call(
     tool_args: dict[str, Any],
     tool_call_id: str | None,
     *,
+    identity: str | None = None,
     step: int | None = None,
 ) -> str | None:
     """
     Fingerprint a tool call: tool name, arguments, and the model-issued call id.
 
+    ``identity`` names what the call acts on, such as an attached sandbox's handle, for a
+    toolset whose results must not replay once that changes. ``None`` leaves it out.
+
     ``tool_call_id`` round-trips through the model-response cache, so it is
     stable under faithful replay but regenerated whenever a live model call
     replaces a cached response -- chaining invalidation to downstream tool steps.
 
-    Only the name, arguments and call id are hashed, so neither model settings
+    Only the name, arguments, call id and identity are hashed, so neither model settings
     nor the message history can affect a tool fingerprint. Arguments arrive as
     live objects pydantic has already validated, and the tool has not run yet,
     so they are rendered from copies (see ``_render``): hashing must neither order
@@ -646,9 +650,10 @@ def fingerprint_tool_call(
     has not read, and must not change what the tool will see.
     """
     try:
-        return _digest(
-            {"name": name, "args": _render(tool_args, copy_first=True), "tool_call_id": tool_call_id}
-        )
+        payload = {"name": name, "args": _render(tool_args, copy_first=True), "tool_call_id": tool_call_id}
+        if identity is not None:
+            payload["identity"] = identity
+        return _digest(payload)
     except Exception as exc:
         # As for model requests: whatever rendering the arguments raises costs this
         # step its verification, never the task.

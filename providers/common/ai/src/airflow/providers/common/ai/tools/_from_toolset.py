@@ -114,6 +114,15 @@ def tool_call_scope(
 _RESTORE_RETRY_COUNT = "_airflow_restore_retry_count"
 
 
+# Set on the function of each tool this module builds from a toolset with a durable identity.
+_DURABLE_IDENTITY = "_airflow_durable_identity"
+
+
+def get_durable_identity(tool: AirflowTool) -> str | None:
+    """Return what ``tool``'s calls act on, if a recorded result must not replay once that changes."""
+    return getattr(tool.function, _DURABLE_IDENTITY, None)
+
+
 def retry_count_restorer(tool: AirflowTool) -> Callable[[Hashable, RetryCount], Awaitable[None]] | None:
     """
     Return what restores a count an earlier attempt recorded into ``tool``'s retry budget.
@@ -453,6 +462,7 @@ def _as_airflow_tool(
             in_order.done(ticket)
 
     setattr(function, _RESTORE_RETRY_COUNT, restore)
+    setattr(function, _DURABLE_IDENTITY, getattr(toolset, "_durable_identity", None))
     return AirflowTool(
         name=name,
         description=tool.tool_def.description or name,

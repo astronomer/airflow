@@ -46,10 +46,24 @@ Changelog
     agent starts over, repeating the tool calls it had made (:ref:`durable-not-journaled`).
 
   ``AgentOperator`` and ``@task.agent`` now also refuse an ``AirflowDurability`` capability
-  you pass in ``capabilities`` when the agent has a ``SandboxToolset`` or a capability that
-  creates a sandbox for each run and the task can retry, ``durable=False`` included. Remove
+  you pass in ``capabilities`` when the agent has a ``SandboxToolset`` that provisions its own
+  sandbox or a capability that creates a sandbox for each run and the task can retry,
+  ``durable=False`` included. Remove
   the ``AirflowDurability`` capability, move the sandbox work into its own task, or set
   ``retries=0`` with no ``retry_policy``.
+
+.. warning::
+  **Durable execution now works with a** ``SandboxToolset`` **attached to a sandbox**
+
+  For ``AgentOperator`` and ``@task.agent``, a ``SandboxToolset`` with ``attach_to`` no longer
+  turns the default off or makes ``durable=True`` fail the Dag import. On Airflow 3.3 and later,
+  a task that can retry now replays what its failed attempt completed. To keep running every
+  step again, pass ``durable=False``. A toolset that provisions its own sandbox is not affected.
+
+  The ``run_command`` description of an attached sandbox that recorded its expiry now gives the
+  UTC time it ends instead of the minutes left. A task that recorded steps with an attached
+  sandbox before the upgrade, through ``AirflowDurability`` or ``run_durably``, runs live on its
+  next retry from the first step the upgrade changed, repeating those tool calls.
 
 .. warning::
   ``approval_notifiers`` **change how they render, send and time out**

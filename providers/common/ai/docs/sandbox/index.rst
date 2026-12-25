@@ -314,7 +314,7 @@ Without ``SandboxToolset``, you give up what it adds for Airflow:
 a capability that creates a sandbox for each run, and the default leaves durable execution off
 (:ref:`durable-not-journaled`). A capability is not refused when the last response in
 ``message_history`` names an existing sandbox, which the run continues in; a ``SandboxToolset``
-is refused whatever the history holds. With ``message_history`` set, ``durable=True`` refuses
+is judged by ``attach_to`` alone, whatever the history holds. With ``message_history`` set, ``durable=True`` refuses
 such a capability when the task runs rather than when the Dag loads. Tool metadata does not
 change this: it holds even when every tool that uses the sandbox has ``{"airflow": False}``.
 The operator does not see a sandbox declared in an agent spec file, so durable execution stays
@@ -322,10 +322,10 @@ on for it (:ref:`durable-not-journaled`).
 
 A capability that attaches to an existing sandbox by id, such as ``ModalSandbox`` with its
 deprecated ``sandbox_id=``, keeps durable execution on: a retry reaches the same sandbox, so
-the files the failed attempt wrote are still there. A ``SandboxToolset`` is refused even when
-it is attached: its ``run_command`` description can say how much of the sandbox's lifetime is
-left, so a retry can send a request that differs from the recorded one, and the steps then
-run again in the sandbox they already changed.
+the files the failed attempt wrote are still there. A ``SandboxToolset`` with ``attach_to``
+keeps it on for the same reason. When the sandbox recorded its expiry, its ``run_command``
+description gives the date and time the sandbox ends, in UTC, not the time left, so a retry
+sends the same request.
 
 ``enable_hitl_review=True`` is allowed, because the saved conversation names the sandbox and
 a regeneration continues in it. Tool approval resumes in that sandbox the same way
@@ -363,10 +363,10 @@ you picked in advance; the opening of this page lists what to use instead.
   passed as ``spec`` (:ref:`sandbox-callable-spec`) or a task that provisions a sandbox for attachment can
   read the connection itself. Anything injected is readable by the model
   (:ref:`sandbox-credentials`).
-- **It cannot be combined with durable execution.** ``durable=True`` raises, and by
-  default the operator turns durable execution off for that task and logs why. HITL
-  review and per-tool approval work only when the toolset is attached to a sandbox
-  another task created with ``attach_to`` (:ref:`sandbox-lifecycle`).
+- **A sandbox it provisions cannot be combined with durable execution.** ``durable=True``
+  raises, and by default the operator turns durable execution off for that task and logs
+  why. Durable execution, HITL review and per-tool approval work only when the toolset is
+  attached to a sandbox another task created with ``attach_to`` (:ref:`sandbox-lifecycle`).
 - **A run that outlives its sandbox's lifetime fails the task**: ``sandbox_timeout``,
   or ``ttl_seconds`` on Boat (:ref:`sandbox-lifecycle`).
 - **A backend refuses a network rule it cannot enforce.** It raises rather than
