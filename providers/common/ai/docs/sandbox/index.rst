@@ -284,9 +284,11 @@ Without ``SandboxToolset``, you give up what it adds for Airflow:
 - **Cleanup.** Ending the run does not delete a harness sandbox. It stays until you call
   the capability's ``destroy()`` or a timeout of the provider's removes it, and every
   attempt that creates one, successful ones included, leaves its own behind.
-  ``DockerContainer`` has no such timeout, and a failed attempt leaves you no ref to pass
-  to ``destroy()``. Its containers carry the label ``ai.pydantic.workspace=true``, so on
-  the worker host you can list them and remove one by name:
+  ``DockerContainer`` has no such timeout. With ``durable=True``, or an
+  ``AirflowDurability`` capability you pass yourself, the task log names the sandbox to pass
+  to ``destroy()`` (:ref:`durable-run-sandbox`); otherwise, a failed attempt leaves you no
+  ref. Its containers carry the label ``ai.pydantic.workspace=true``, so on the worker host
+  you can list them and remove one by name:
 
   .. code-block:: bash
 
@@ -296,7 +298,8 @@ Without ``SandboxToolset``, you give up what it adds for Airflow:
   ``--volumes`` also removes the container's anonymous volumes; named volumes and bind
   mounts stay. The list holds every such container of that Docker daemon, and it does not
   show which are in use: a leftover keeps running just like one that is needed. A
-  container can belong to a running task, to a run waiting for tool approval or HITL
+  container can belong to a running task, to a task waiting to retry under durable
+  execution, to a run waiting for tool approval or HITL
   review, or to a conversation a later run continues from ``message_history``. Check when
   it was created, and remove it only when none of these can still need it. A run that
   comes back for a removed container fails with ``WorkspaceUnavailableError`` when it next
@@ -310,15 +313,17 @@ Without ``SandboxToolset``, you give up what it adds for Airflow:
 - **Exports and attaching.** There is no ``exports``, and no ``attach_to``: nothing renders
   the sandbox ID an upstream task returned, or checks which task the sandbox belongs to.
 
-``AgentOperator`` treats the two alike for durable execution: ``durable=True`` is refused with
-a capability that creates a sandbox for each run, and the default leaves durable execution off
-(:ref:`durable-not-journaled`). A capability is not refused when the last response in
+``AgentOperator`` treats the two differently for durable execution. With ``durable=True``, a
+retry continues in the sandbox a capability created on the first attempt
+(:ref:`durable-run-sandbox`), while a ``SandboxToolset`` that provisions its own sandbox is
+refused. The default leaves durable execution off for both
+(:ref:`durable-not-journaled`). The default stays on for a capability when the last response in
 ``message_history`` names an existing sandbox, which the run continues in; a ``SandboxToolset``
-is judged by ``attach_to`` alone, whatever the history holds. With ``message_history`` set, ``durable=True`` refuses
-such a capability when the task runs rather than when the Dag loads. Tool metadata does not
+is judged by ``attach_to`` alone, whatever the history holds. Tool metadata does not
 change this: it holds even when every tool that uses the sandbox has ``{"airflow": False}``.
 The operator does not see a sandbox declared in an agent spec file, so durable execution stays
-on for it (:ref:`durable-not-journaled`).
+on for it, and under the default a retry does not continue in that sandbox
+(:ref:`durable-not-journaled`).
 
 A capability that attaches to an existing sandbox by id, such as ``ModalSandbox`` with its
 deprecated ``sandbox_id=``, keeps durable execution on: a retry reaches the same sandbox, so

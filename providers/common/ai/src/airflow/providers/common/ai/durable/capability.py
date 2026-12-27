@@ -62,6 +62,7 @@ from airflow.providers.common.ai.durable.fingerprint import (
     fingerprint_deferred_tool_requests,
     fingerprint_model_request,
     fingerprint_tool_call,
+    fingerprint_workspace_call,
 )
 from airflow.providers.common.ai.durable.journal import Unrecordable, current_journal, get_executing_step
 from airflow.providers.common.ai.durable.member_stamp import (
@@ -72,6 +73,7 @@ from airflow.providers.common.ai.durable.member_stamp import (
 from airflow.providers.common.ai.durable.replay_usage import ReplayUsageLedger, is_successful_tool_payload
 from airflow.providers.common.ai.exceptions import DurableJournalError, DurableToolMetadataError
 from airflow.providers.common.ai.utils.masking import mask_secrets
+from airflow.providers.common.ai.utils.task_logger import get_task_logger
 from airflow.providers.common.ai.utils.tool_metrics import record_tool_call
 from airflow.providers.common.ai.utils.toolset_base import AirflowToolset
 from airflow.providers.common.ai.utils.toolsets import iter_toolsets
@@ -88,14 +90,18 @@ if TYPE_CHECKING:
     # The operation a backend binds is typed only in these modules; ``bind`` itself is public.
     from pydantic_ai.durable_exec._operation import DurableOperation, ParamsT, ResultT, WireT
     from pydantic_ai.durable_exec._operation_backend import BoundDurableOperation
+    from pydantic_ai.durable_exec._workspace import WorkspaceCall
     from pydantic_ai.messages import ModelMessage
     from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
     from pydantic_ai.run import AgentRunResult
     from pydantic_ai.settings import ModelSettings
     from pydantic_ai.tools import RunContext, ToolDefinition
     from pydantic_ai.toolsets import ToolsetFunc
+    from pydantic_ai.workspaces import WorkspaceRef
 
-    from airflow.providers.common.ai.durable.journal import DurableRun, JournalStep, StepKind
+    from airflow.providers.common.ai.durable.journal import DurableJournal, DurableRun, JournalStep, StepKind
+
+log = get_task_logger()
 
 __all__ = ["AirflowDurability"]
 
@@ -107,6 +113,12 @@ _ModelRequestKey: TypeAlias = (
 )
 _ToolCallKey: TypeAlias = "tuple[str, dict[str, Any], RunContext[Any]]"
 _CapabilityOperationKey: TypeAlias = "tuple[str | None, dict[str, Any], RunContext[Any]]"
+# The workspace operation's: the call, the ref it is made on, and the run id.
+_WorkspaceCallKey: TypeAlias = "tuple[WorkspaceCall, WorkspaceRef | None, str | None]"
+
+# Workspaces that name the same ref on every attempt, so a record of one would never be read. One
+# missing here only costs an unused record and a log line.
+_FIXED_WORKSPACE_PROVIDERS = frozenset({"local", "windows", "ssh"})
 
 try:
     from pydantic_ai.mcp import MCPToolset
@@ -403,6 +415,10 @@ class AirflowDurability(BaseDurabilityCapability[AgentDepsT]):
     soon as the run succeeds, so that clearing the task later starts it fresh: a task that
     runs several agents replays only the run that failed, and runs the ones before it again.
 
+    When a capability creates a sandbox for the run, such as pydantic-ai-harness
+    ``DockerContainer``, the journal keeps which one, and a retry continues in it. The task
+    does not destroy it.
+
     A tool that must run on every attempt, such as one that reads the current time or
     creates a temporary table, opts out with ``metadata={"airflow": False}``; for tools of
     a toolset you do not define, such as ``SQLToolset``, add the capability
@@ -431,6 +447,10 @@ class AirflowDurability(BaseDurabilityCapability[AgentDepsT]):
         codec=_JOURNAL_CODEC,
     )
 
+    # AgentOperator turns this off where durable execution is only on by default: a retry
+    # there gets a new sandbox, since the recorded one may be on another worker.
+    _records_sandbox: bool = True
+
     def __init__(
         self,
         *,
@@ -442,6 +462,8 @@ class AirflowDurability(BaseDurabilityCapability[AgentDepsT]):
         # Keyed by agent too: pydantic-ai binds a shallow copy of this capability to each
         # agent it is attached to, and the copies share this dict.
         self._fingerprint_models: dict[tuple[int, str | None], Model] = {}
+        # Journal runs started to look up their sandbox, by run id, until ``wrap_run`` takes them.
+        self._sandbox_runs: dict[tuple[DurableJournal, str | None], DurableRun] = {}
 
     @property
     def in_durable_context(self) -> bool:
@@ -486,7 +508,7 @@ class AirflowDurability(BaseDurabilityCapability[AgentDepsT]):
         journal = current_journal()
         if journal is None:
             return await super().wrap_run(ctx, handler=handler)
-        durable_run = journal.start_run()
+        durable_run = self._sandbox_runs.pop((journal, ctx.run_id), None) or journal.start_run()
         # Keeps replays out of the usage the run counts and is limited by, which is the
         # cross-attempt total when AgentOperator passes one as ``usage=``.
         ledger = ReplayUsageLedger(run_usage=ctx.usage, usage_limits=ctx.usage_limits)
@@ -602,6 +624,17 @@ class _AirflowOperationBackend(CallableOperationBackend[_StepMode]):
     ) -> object:
         active = _ACTIVE_RUN.get()
         if active is None:
+            # pydantic-ai creates or attaches to the run's sandbox before ``wrap_run`` starts the journal run.
+            if (
+                self._durability._records_sandbox
+                and _is_sandbox_ensure(operation_id, cache_key)
+                and (journal := current_journal()) is not None
+            ):
+                _, ref, run_id = cast("_WorkspaceCallKey", cache_key)
+                if ref is None:
+                    return await self._create_or_reuse_sandbox(journal, run_id, operation_id, body)
+                if ref.provider not in _FIXED_WORKSPACE_PROVIDERS:
+                    return await self._attach_to_sandbox(journal, run_id, body)
             return await body()
         match operation_id:
             case ModelRequestId(streaming=streaming):
@@ -632,6 +665,20 @@ class _AirflowOperationBackend(CallableOperationBackend[_StepMode]):
                 # step runs. A position of its own would be missing when the step replays, and every
                 # step after it would run again.
                 return await body()
+            case CapabilityOperationId(capability_id="workspace", operation="call"):
+                call, ref, _ = cast("_WorkspaceCallKey", cache_key)
+                step = self._claim(
+                    active,
+                    operation_id,
+                    name,
+                    kind="other",
+                    fingerprint=fingerprint_workspace_call(call, ref),
+                )
+                if step.replayed:
+                    return step.payload
+                # pydantic-ai hands an expected error, such as a missing file, back as data; recorded,
+                # it would replay on every retry.
+                return await step.run(body, record_if=_is_not_workspace_error)
             case CapabilityOperationId():
                 step = self._claim(
                     active,
@@ -651,6 +698,81 @@ class _AirflowOperationBackend(CallableOperationBackend[_StepMode]):
                 if step.replayed:
                     return step.payload
                 return await step.run(body)
+
+    async def _create_or_reuse_sandbox(
+        self,
+        journal: DurableJournal,
+        run_id: str | None,
+        operation_id: DurableOperationId,
+        body: Callable[[], Awaitable[object]],
+    ) -> object:
+        """
+        Return the sandbox an earlier attempt of this run used, or create one and record it.
+
+        The recorded sandbox is not checked here: one that is gone fails the run when the run
+        first uses it, and the record is kept, so no later attempt starts over in an empty one.
+        """
+        durable_run = journal.start_run()
+        payload: object = durable_run.load_workspace()
+        if payload is not None:
+            if not (self._loads(operation_id, payload) and _names_sandbox(payload)):
+                raise DurableJournalError("durable execution found a sandbox record it cannot read")
+            message = "Durable: continuing in the sandbox an earlier attempt used"
+        elif durable_run.holds_recorded_steps():
+            raise DurableJournalError(
+                "durable execution holds steps of this agent run but no record of a sandbox for it, so "
+                "replaying them could continue in an empty one. Delete the task instance's task state "
+                "(before Airflow 3.3, its file under [common.ai] durable_cache_path) to start over."
+            )
+        else:
+            payload = await body()
+            if not _names_sandbox(payload):
+                # Creating it failed; pydantic-ai raises the error the payload carries.
+                return payload
+            if not durable_run.save_workspace(payload):
+                ref = payload["ref"]
+                raise OSError(
+                    f"durable execution could not record the {ref['provider']} sandbox {ref['id']!r} it "
+                    "created for this run, so a retry could not continue in it. Destroy it by hand."
+                )
+            message = "Durable: recorded the sandbox created for this run; the task does not destroy it"
+        ref = payload["ref"]
+        log.info(message, provider=ref["provider"], sandbox_id=ref["id"])
+        self._durability._sandbox_runs[journal, run_id] = durable_run
+        return payload
+
+    async def _attach_to_sandbox(
+        self, journal: DurableJournal, run_id: str | None, body: Callable[[], Awaitable[object]]
+    ) -> object:
+        """
+        Attach to the sandbox the run was given, such as the one its message history names, and record it.
+
+        A retry may start without that history: one after a run that resumed from tool approval
+        does, and continues in the recorded sandbox. A sandbox the run is given always wins over
+        the record.
+        """
+        payload = await body()
+        if not _names_sandbox(payload):
+            # Attaching failed; pydantic-ai raises the error the payload carries.
+            return payload
+        durable_run = journal.start_run()
+        ref = payload["ref"]
+        if durable_run.save_workspace(payload):
+            log.info(
+                "Durable: recorded the sandbox this run continues in; the task does not destroy it",
+                provider=ref["provider"],
+                sandbox_id=ref["id"],
+            )
+        else:
+            # Not a failure: a retry whose message_history names the sandbox does not need the record.
+            log.warning(
+                "Durable: could not record the sandbox this run continues in; if the run fails, a "
+                "retry that takes no sandbox from its message history may fail too",
+                provider=ref["provider"],
+                sandbox_id=ref["id"],
+            )
+        self._durability._sandbox_runs[journal, run_id] = durable_run
+        return payload
 
     async def _model_request(
         self,
@@ -897,6 +1019,31 @@ def _is_journaled_tool_payload(payload: object) -> bool:
         case "approval_required" | "call_deferred":
             return True
     return False
+
+
+def _is_sandbox_ensure(operation_id: DurableOperationId, cache_key: tuple[object, ...]) -> bool:
+    """Whether this is the workspace operation that creates the run's environment, or attaches to it."""
+    match operation_id:
+        case CapabilityOperationId(capability_id="workspace", operation="call"):
+            if len(cache_key) != 3 or not hasattr(cache_key[0], "method"):
+                raise DurableJournalError(
+                    "durable execution does not recognize how this version of pydantic-ai runs workspace "
+                    "operations, so it cannot keep the run's sandbox across retries"
+                )
+            return cast("_WorkspaceCallKey", cache_key)[0].method == "ensure"
+    return False
+
+
+def _names_sandbox(payload: object) -> TypeGuard[dict[str, Any]]:
+    """Whether a workspace operation's payload says which sandbox it reached; a failed one carries an error."""
+    if not isinstance(payload, dict) or payload.get("error") is not None:
+        return False
+    ref = payload.get("ref")
+    return isinstance(ref, dict) and "provider" in ref and "id" in ref
+
+
+def _is_not_workspace_error(payload: object) -> bool:
+    return not (isinstance(payload, dict) and payload.get("error") is not None)
 
 
 def _fingerprint_capability_operation(cache_key: tuple[object, ...]) -> str | None:

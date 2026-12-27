@@ -26,29 +26,40 @@ Changelog
 ---------
 
 .. warning::
-  **Durable execution is refused or turned off for an agent with a sandbox a retry would find empty**
+  **Durable execution changes for a capability that creates a sandbox for each run**
 
   A capability such as ``DockerContainer`` or ``E2BSandbox`` from ``pydantic-ai-harness``
-  gives every attempt a new sandbox, so replaying the failed attempt's tool calls would leave
-  out the files they wrote. For ``AgentOperator`` and ``@task.agent``, unless the last
-  response in ``message_history`` names an existing sandbox:
+  creates a new sandbox for each run, so replaying the failed attempt's tool calls would leave
+  out the files they wrote.
 
-  * ``durable=True`` with such a capability loaded in 1.3.0; now the Dag fails to import. When
-    ``message_history`` is set, or a templated ``agent_params`` carries the capability, the
-    task fails when it runs instead and is not retried.
-  * The default now leaves durable execution off for the task. A task instance that started
-    an agent run under durable execution before the upgrade and has not succeeded since, such
-    as one waiting to retry or waiting for tool approval, fails with ``DurableJournalError``
-    when its agent next runs from the start or resumes from tool approval, even after the
-    reviewer approves. A task waiting for a HITL review is not affected when it resumes. To
-    run a failing one, pass ``durable=False`` or delete the task instance's task state
-    (:ref:`durable-clear` lists which clears do that); either way the
-    agent starts over, repeating the tool calls it had made (:ref:`durable-not-journaled`).
+  * With ``durable=True``, or an ``AirflowDurability`` capability you pass yourself, a retry
+    now continues in the sandbox the first attempt created, and the task does not destroy it
+    (:ref:`durable-run-sandbox`). A task instance that recorded steps with such a capability
+    before the upgrade fails with ``DurableJournalError`` when it is waiting to retry, or, with
+    ``durable=True``, waiting for tool approval, since its journal does not name the sandbox.
+    It does not fail when the last response in ``message_history`` names an existing sandbox.
+    Delete the task instance's task state (before Airflow 3.3, its file under
+    ``[common.ai] durable_cache_path``) to start over. With an ``AirflowDurability``
+    capability you pass yourself, a task waiting for tool approval resumes in its sandbox. If
+    the resumed run then fails, a retry starts the agent over in that same sandbox, and a tool
+    that needs approval asks for it again; on Airflow 3.3, asking again fails with
+    ``ToolApprovalAlreadyRequestedError``. Continuing in that sandbox needs the run to have
+    recorded it and the sandbox to still exist; :ref:`durable-run-sandbox` lists what happens
+    otherwise, and what such a retry does not run again.
+  * The default now leaves durable execution off for an ``AgentOperator`` or ``@task.agent``
+    task with such a capability, unless the last response in ``message_history`` names an
+    existing sandbox. A task instance that started an agent run under durable execution before
+    the upgrade and has not succeeded since, such as one waiting to retry or waiting for tool
+    approval, fails with ``DurableJournalError`` when its agent next runs from the start or
+    resumes from tool approval, even after the reviewer approves. A task waiting for a HITL
+    review is not affected when it resumes. To run a failing one, pass ``durable=False`` or
+    delete the task instance's task state (:ref:`durable-clear` lists which clears do that);
+    either way the agent starts over, repeating the tool calls it had made
+    (:ref:`durable-not-journaled`).
 
   ``AgentOperator`` and ``@task.agent`` now also refuse an ``AirflowDurability`` capability
   you pass in ``capabilities`` when the agent has a ``SandboxToolset`` that provisions its own
-  sandbox or a capability that creates a sandbox for each run and the task can retry,
-  ``durable=False`` included. Remove
+  sandbox and the task can retry, ``durable=False`` included. Remove
   the ``AirflowDurability`` capability, move the sandbox work into its own task, or set
   ``retries=0`` with no ``retry_policy``.
 

@@ -160,23 +160,23 @@ reason, in these cases:
   does not compare the handle, so pass ``durable=False`` to such a task. Other tasks can use the
   sandbox between attempts, and replay does not detect what they changed.
 - A capability that creates a sandbox for each run, such as ``DockerContainer`` or
-  ``E2BSandbox`` from ``pydantic-ai-harness`` (:ref:`sandbox-harness`). The retry gets a new,
-  empty sandbox, so replaying the first attempt's commands would leave out the files they
-  wrote. A capability that works in a fixed directory, such as ``LocalWorkspace``, keeps
-  durable execution on. That is safe only when the retry sees the same directory. A retry
-  that runs in a new Kubernetes pod or on another Celery worker, where the path exists but is
-  empty, replays the first attempt's commands and carries on without the files they wrote.
-  A sandbox capability built per run by a function cannot be seen here either. Nor can one
-  declared in an agent spec file (``agent_params={"spec_file": ...}``): durable execution
-  stays on, under the default and with ``durable=True``, and a retry replays the recorded
-  commands without running them, then carries on in a new, empty sandbox. Pass
-  ``durable=False`` to such a task. Tool metadata
-  does not change either sandbox rule: durable execution stays off, and ``durable=True`` is
-  refused, even when every tool that uses the sandbox has ``{"airflow": False}``.
-  When the last response in ``message_history`` names an existing sandbox, the run continues
-  in it, so durable execution stays on. With ``message_history`` set, or a templated
-  ``agent_params`` that carries the capability, ``durable=True`` refuses such a capability when the
-  task runs rather than when the Dag loads, and the task is not retried.
+  ``E2BSandbox`` from ``pydantic-ai-harness`` (:ref:`sandbox-harness`). Pass ``durable=True``
+  to have a retry continue in the sandbox the first attempt created
+  (:ref:`durable-run-sandbox`). A capability that works in a fixed directory, such as
+  ``LocalWorkspace``, keeps durable execution on. That is safe only when the retry sees the
+  same directory. A retry that runs in a new Kubernetes pod or on another Celery worker,
+  where the path exists but is empty, replays the first attempt's commands and carries on
+  without the files they wrote. A sandbox capability built per run by a function cannot be
+  seen here. Under the default, pydantic-ai refuses the run when it starts, so the task runs
+  it again without durable execution, and ``durable=True`` fails the task. To use durable
+  execution, pass the capability instance itself. One declared in an agent spec file
+  (``agent_params={"spec_file": ...}``) cannot be seen either: under the default, durable
+  execution stays on, and a retry replays the recorded commands without running them, then
+  carries on in a new, empty sandbox. Pass ``durable=True`` or ``durable=False`` to such a
+  task. Tool metadata does not change either sandbox rule: the default leaves durable
+  execution off even when every tool that uses the sandbox has ``{"airflow": False}``. When
+  the last response in ``message_history`` names an existing sandbox, the run continues in
+  it, so durable execution stays on.
 - A toolset durable replay has no name for (:ref:`durable-toolset-ids`): a pydantic-ai
   ``MCPToolset`` without an ``id``, a ``functools.partial`` or other callable without a
   ``__qualname__`` that builds a toolset per run, or two toolsets that share an id.
@@ -213,10 +213,8 @@ reason, in these cases:
   be refused the same way after the reviewer has answered. Pass ``durable=False`` to such a task.
 - A context with no task state store, such as one a unit test builds by hand.
 
-``durable=True`` refuses the first four with a ``ValueError`` when the Dag loads, except that a
-capability that creates a sandbox is checked when the task runs if ``message_history`` is set or
-only a templated ``agent_params`` carries it. A ``durable=True`` refusal deferred to run time for
-either reason fails the task without retrying.
+``durable=True`` accepts a capability that creates a sandbox. It refuses the other three of the
+first four with a ``ValueError`` when the Dag loads.
 
 The default decides this at the start of every attempt, for every case above except an agent
 pydantic-ai refuses once its run has started (that case has its own rule) and a missing task
@@ -237,13 +235,74 @@ An ``AirflowDurability`` capability you pass yourself journals each agent run on
 as in a plain ``@task``, deleting the run's steps as soon as it succeeds. The operator then
 adds none of its own, and the task log says so. ``durable=True`` together with the
 capability is refused. So is the capability on a task that can retry when the agent has a
-``SandboxToolset`` that provisions its own sandbox or a capability that creates a sandbox for
-each run, whatever ``durable`` is (see Limitations below).
+``SandboxToolset`` that provisions its own sandbox, whatever ``durable`` is (see Limitations
+below).
 
 A step durable execution cannot record stays live: under the default, a model response
 or tool result the journal cannot hold is named in a warning and runs again on retry, and
 the steps after it may run again too. ``durable=True`` fails the task on it instead, and
 so does an ``AirflowDurability`` capability you pass yourself (:ref:`durable-side-effects`).
+
+.. _durable-run-sandbox:
+
+The sandbox of a run
+--------------------
+
+With ``durable=True``, or an ``AirflowDurability`` capability you pass yourself, the journal
+records which sandbox each agent run works in, whether a capability such as
+``DockerContainer`` created it or the conversation names it, and a retry continues in it
+instead of creating another. When the retry's own ``message_history`` names a sandbox, the run
+uses that one.
+
+- The retry has to reach that sandbox. A ``DockerContainer`` runs on the worker host, so the
+  retry has to run on the same one. If the sandbox is gone or cannot be reached, the run fails
+  with ``WorkspaceUnavailableError`` when it first uses the sandbox, not when it starts. The
+  journal is kept, so a later attempt that uses the sandbox fails the same way until you
+  delete it (:ref:`durable-journal-storage`). A retry that does not use the sandbox can succeed.
+  After the same tool call fails on two attempts in a row, the model is asked again, and it
+  may answer without using the sandbox. A run whose own ``message_history`` names the sandbox
+  fails when it starts instead, on every attempt, whether or not it uses the sandbox; deleting
+  the journal does not change that.
+- The task does not destroy the sandbox, even when it succeeds. The task log names its
+  provider and id; pass them to the capability's ``destroy()``, or remove it with the
+  provider's own tools (:ref:`sandbox-harness`).
+- An attempt killed after the sandbox was created but before it was recorded leaves a sandbox
+  that nothing names, and the retry creates another.
+- A retry whose steps stop matching the journal runs them again in the same sandbox, so its
+  commands see the files earlier attempts left. A change to the capability's image takes
+  effect only once you delete the task instance's task state. A change to its ``env`` or
+  ``working_dir`` applies on the retry, so a relative path may no longer reach a file an
+  earlier attempt wrote.
+- When an agent run cannot create its sandbox and you run it again in the same attempt, it
+  is recorded under a new number. The next attempt does not find it there: it creates another
+  sandbox and runs that agent's steps again.
+- The sandbox of an agent run started from inside a tool is not recorded. If that agent has
+  its own ``AirflowDurability``, a retry that runs the tool again replays the agent's
+  recorded steps and continues in a new, empty sandbox, without an error. Leave
+  ``AirflowDurability`` off such an agent.
+- A journal that holds steps of a run but not its sandbox fails with ``DurableJournalError``,
+  since replaying the steps could continue in an empty sandbox. An earlier version of this
+  provider wrote such journals, and so does a resumed run that could not record its sandbox
+  (next item).
+- With an ``AirflowDurability`` capability you pass yourself, a retry of a run that failed after
+  it resumed from tool approval starts the agent over in the same sandbox. The model is asked
+  again from the start, so it may repeat the tool calls it made before the pause; they see the
+  files those calls left, and a tool that needs approval asks for it again. On Airflow 3.3,
+  where a task instance can ask only once, asking again fails with
+  ``ToolApprovalAlreadyRequestedError``. The same goes for a task that was waiting for
+  approval without durable execution when you added ``durable=True``. The run records the
+  sandbox when it resumes. If that write fails, the task log has a warning and the run goes on;
+  if the run then fails after recording a step, every retry fails with ``DurableJournalError``
+  until you delete the journal (:ref:`durable-journal-storage`). If the sandbox is gone or
+  cannot be reached when the run resumes, that run fails, and a retry creates a new one; a
+  sandbox that still exists is left behind.
+- When a run fails after it resumed from tool approval, the retry starts over but does not run
+  again a ``@durable_operation`` that a capability calls in ``before_run``: the step returns the
+  result the resumed run recorded. Likewise, when a function builds a toolset, the retry's first
+  model request offers the tools that toolset listed in the resumed run, not the ones it lists
+  now. This applies with an ``AirflowDurability`` capability you pass yourself, and to a task
+  that was waiting for approval without durable execution when you added ``durable=True``, with
+  or without a sandbox.
 
 .. _durable-toolset-ids:
 
@@ -329,8 +388,12 @@ The journal holds one entry per step, under keys that start with
   tool calls the model asked for;
 - each tool result, after Airflow's secret masker, so a connection password in a result
   is stored as ``***``;
+- what a capability hook's ``ctx.workspace`` calls return, such as file contents and command
+  output. Airflow's secret masker does not run on it;
 - the run id the retries keep, the list of agent runs the task started, and a note per run
-  of where an attempt failed.
+  of where an attempt failed;
+- the sandbox a run works in: its provider, id and working directory
+  (:ref:`durable-run-sandbox`).
 
 For ``LlamaIndexEmbeddingOperator`` with ``durable=True``, it holds each finished batch of
 vectors under ``__commonai_durable__embed_batch_0``, ``__commonai_durable__embed_batch_1``
@@ -842,19 +905,16 @@ Limitations
 
 - Durable execution cannot be combined with a ``SandboxToolset`` that provisions its own
   sandbox: the default leaves it off for that task, and ``durable=True`` raises ``ValueError``
-  when the Dag is parsed. The same goes for a capability that creates a sandbox for each run,
-  except one declared in a spec file, which is not seen (:ref:`durable-not-journaled`).
+  when the Dag is parsed.
 - ``AgentOperator`` and ``@task.agent`` also refuse an ``AirflowDurability`` capability you
-  pass yourself over either of these on a task that can retry, ``durable=False`` included,
+  pass yourself over such a toolset on a task that can retry, ``durable=False`` included,
   since the capability journals there too. With ``retries=0`` and no ``retry_policy`` it is
   accepted under the default or ``durable=False``.
 - Only ``AgentOperator`` and ``@task.agent`` make these checks. In a plain ``@task``, or any
   other code that builds the agent itself, do not add ``AirflowDurability`` to an agent that
-  has a ``SandboxToolset`` that provisions its own sandbox or a capability that creates a
-  sandbox for each run: a retry
-  replays the recorded commands of the failed attempt without running them, then carries on
-  in whatever the sandbox holds then, which for a sandbox created per run is nothing,
-  without an error.
+  has a ``SandboxToolset`` that provisions its own sandbox: a retry replays the recorded
+  commands of the failed attempt without running them, then carries on in a new, empty
+  sandbox, without an error.
 - A task instance that is retried across an upgrade of this provider from a version
   without ``AirflowDurability`` runs its steps live once: the journal keys changed.
 

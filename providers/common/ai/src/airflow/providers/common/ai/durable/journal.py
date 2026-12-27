@@ -62,7 +62,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
-from airflow.providers.common.ai.durable.base import RUN_ID_KEY, RUNS_KEY, build_run_meta_key, build_step_key
+from airflow.providers.common.ai.durable.base import (
+    RUN_ID_KEY,
+    RUNS_KEY,
+    build_run_meta_key,
+    build_run_workspace_key,
+    build_step_key,
+)
 from airflow.providers.common.ai.durable.storage import DurableStorage
 from airflow.providers.common.ai.exceptions import DurableJournalError
 from airflow.providers.common.ai.observability import make_task_instance_run_key
@@ -153,13 +159,19 @@ class JournalStep:
             self.durable_run.journal.stats.replayed[self.kind] += 1
 
     async def run(
-        self, body: Callable[[], Awaitable[Any]], *, to_record: Callable[[Any], Any] | None = None
+        self,
+        body: Callable[[], Awaitable[Any]],
+        *,
+        to_record: Callable[[Any], Any] | None = None,
+        record_if: Callable[[Any], bool] | None = None,
     ) -> Any:
         """
         Run a step that was not replayed and record what ``body`` returns, or that it raised.
 
         :param to_record: Transforms the live result before it is recorded, such as
             masking secrets in a tool result. The live result is returned unchanged.
+        :param record_if: Says whether to record the live result; one it turns down
+            runs again on retry.
         """
         try:
             with self.executing():
@@ -167,7 +179,7 @@ class JournalStep:
         except Exception as error:
             self.fail(error)
             raise
-        if not self.replayable:
+        if not self.replayable or (record_if is not None and not record_if(payload)):
             return payload
         if isinstance(payload, Unrecordable):
             self.cannot_record(payload.error)
@@ -292,6 +304,8 @@ class DurableRun:
         self._meta_loaded = False
         # Whether this attempt sent a write for the run's entry.
         self._meta_written = False
+        # Whether this attempt sent a write for the run's sandbox.
+        self._workspace_written = False
         # Whether the step claimed last replayed; a step without a fingerprint replays only
         # if it did, so it is never matched against a different preceding conversation.
         self._previous_replayed = True
@@ -795,18 +809,46 @@ class DurableRun:
         """Delete this run's steps. Call only once the run, and anything that consumes it, has succeeded."""
         self.journal._delete_runs([self])
 
-    def _get_keys(self) -> list[str]:
-        """Return the keys this run may hold in the journal: its steps, from any attempt, and its entry."""
+    def load_workspace(self) -> dict[str, Any] | None:
+        """Return the entry :meth:`save_workspace` stored on an earlier attempt, or ``None``."""
         if not self._started_before:
-            keys = [build_step_key(self.key, position) for position in sorted(self._written_positions)]
-            return [*keys, build_run_meta_key(self.key)] if self._meta_written else keys
+            return None
+        return self.journal.storage.load_step(build_run_workspace_key(self.key))
+
+    def save_workspace(self, entry: dict[str, Any]) -> bool:
+        """
+        Store which sandbox this run works in, so a retry can continue in it.
+
+        It takes no position, so the steps keep theirs. ``False`` when the storage skipped it.
+        """
+        if not self.journal._ensure_runs_listed():
+            return False
+        self._workspace_written = True
+        return self.journal.storage.save_step(build_run_workspace_key(self.key), entry)
+
+    def holds_recorded_steps(self) -> bool:
+        """Whether the journal holds a step an earlier attempt recorded for this run."""
+        return self._started_before and any(
+            self.journal.storage.load_step(key) is not None for key in self._get_step_keys()
+        )
+
+    def _get_step_keys(self) -> list[str]:
+        """Return the step keys an earlier attempt or this one may have written."""
         self._load_meta()
         end = max(self._high_water, self._position)
         # An attempt killed before it could note how far it got may have gone further.
         while self.journal.storage.load_step(build_step_key(self.key, end)) is not None:
             end += 1
-        keys = [build_step_key(self.key, position) for position in range(end)]
-        return [*keys, build_run_meta_key(self.key)]
+        return [build_step_key(self.key, position) for position in range(end)]
+
+    def _get_keys(self) -> list[str]:
+        """Return the keys this run may hold in the journal: its steps, its sandbox and its entry."""
+        if not self._started_before:
+            keys = [build_step_key(self.key, position) for position in sorted(self._written_positions)]
+            if self._workspace_written:
+                keys.append(build_run_workspace_key(self.key))
+            return [*keys, build_run_meta_key(self.key)] if self._meta_written else keys
+        return [*self._get_step_keys(), build_run_workspace_key(self.key), build_run_meta_key(self.key)]
 
     def reject(self, step: JournalStep, *, reason: str) -> None:
         """
