@@ -64,6 +64,7 @@ from airflow.providers.common.ai.durable.journal import (
     JournalStats,
     build_task_storage,
     journal_scope,
+    resumed_after_tool_approval_scope,
 )
 from airflow.providers.common.ai.exceptions import (
     DurableJournalError,
@@ -2270,20 +2271,22 @@ class AgentOperator(CancellableAgentRunMixin, BaseOperator, HITLReviewMixin, Usa
             # The full transcript, not a trimmed one: pydantic-ai reads its last request to skip
             # the calls that already ran in the paused step. No new prompt: it would land after
             # the tool results as a second user turn.
-            result, _ = self._run_agent_tracked(
-                agent,
-                None,
-                run_usage=run_usage,
-                message_history=ModelMessagesTypeAdapter.validate_json(transcript),
-                deferred_tool_results=DeferredToolResults(
-                    approvals={tool_call_id: approval for tool_call_id in tool_call_ids}
-                ),
-                usage_limits=usage_limits,
-                # pydantic-ai refuses a run_id already in the history, so each resume of the try
-                # gets its own; the task-instance id stays the prefix, so the resumed run still
-                # joins back to the task.
-                run_id=f"{ti.id}-resumed-{self._approval_pause_number}",
-            )
+            # A retry cannot pick up the transcript, so it must not replay what this run records.
+            with resumed_after_tool_approval_scope():
+                result, _ = self._run_agent_tracked(
+                    agent,
+                    None,
+                    run_usage=run_usage,
+                    message_history=ModelMessagesTypeAdapter.validate_json(transcript),
+                    deferred_tool_results=DeferredToolResults(
+                        approvals={tool_call_id: approval for tool_call_id in tool_call_ids}
+                    ),
+                    usage_limits=usage_limits,
+                    # pydantic-ai refuses a run_id already in the history, so each resume of the try
+                    # gets its own; the task-instance id stays the prefix, so the resumed run still
+                    # joins back to the task.
+                    run_id=f"{ti.id}-resumed-{self._approval_pause_number}",
+                )
         except BaseException:
             self._report_failed_run(context, run_usage)
             raise

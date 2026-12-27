@@ -54,6 +54,7 @@ from pydantic_ai.capabilities import (
     Toolset,
     WebSearch,
     WrapperCapability,
+    durable_operation,
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -4434,6 +4435,41 @@ def _own_durability() -> dict[str, Any]:
     return {"capabilities": [AirflowDurability(name="analyst")]}
 
 
+def _local_file_tools(files: list[str]) -> FunctionToolset:
+    """``save`` and ``list_files`` as ``box_tools`` has them, over ``files`` instead of a sandbox."""
+
+    def save(name: str) -> str:
+        files.append(name)
+        return "saved"
+
+    def list_files() -> list[str]:
+        return files
+
+    return FunctionToolset(tools=[save, list_files], id="box")
+
+
+class _RunNote(AbstractCapability[Any]):
+    """Reads ``now`` in ``before_run``, in an operation that has nothing to fingerprint it by."""
+
+    id = "note"
+
+    def __init__(self) -> None:
+        self.now = "paused"
+        # A list, so the copy pydantic-ai binds to each agent reports to the one the test holds.
+        self.seen: list[str] = []
+
+    @durable_operation(name="read")
+    async def read(self, ctx: RunContext, key: str) -> str:
+        return self.now
+
+    async def before_run(self, ctx: RunContext) -> None:
+        self.seen.append(await self.read(ctx, "note"))
+
+
+def _with_capability(kwargs: dict[str, Any], capability: AbstractCapability[Any]) -> dict[str, Any]:
+    return {**kwargs, "capabilities": [*kwargs.get("capabilities", ()), capability]}
+
+
 @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="tool approval needs Airflow 3.3+")
 class TestAgentOperatorSandboxAfterToolApproval:
     """
@@ -4529,12 +4565,142 @@ class TestAgentOperatorSandboxAfterToolApproval:
             with pytest.raises(DurableJournalError, match="no record of a sandbox"):
                 scenario.execute(resumed_with(), try_number=try_number)
 
+    sandboxes = pytest.mark.parametrize("sandbox", [True, False], ids=["sandbox", "no-sandbox"])
+
+    @sandboxes
     @modes
-    def test_before_airflow_3_4_the_retry_fails_as_it_may_not_ask_again(
+    def test_a_retry_runs_again_an_operation_the_resumed_run_recorded(
+        self, scenario, paused_with, resumed_with, sandbox
+    ):
+        scenario.sandbox = sandbox
+        note = _RunNote()
+        # Without a sandbox the default turns durable execution on, so say the paused run had it off.
+        parked = scenario.pause(_with_capability(paused_with() or {"durable": False}, note))
+        note.now = "resumed"
+        with pytest.raises(RuntimeError, match="after approval"):
+            scenario.resume(_with_capability(resumed_with(), note), parked, fail=True)
+
+        note.now = "retried"
+        scenario.pause(_with_capability(resumed_with(), note), try_number=2)
+
+        assert note.seen == ["paused", "resumed", "retried"]
+
+    @sandboxes
+    @modes
+    def test_a_retry_lists_the_tools_a_function_builds_now(
+        self, scenario, paused_with, resumed_with, sandbox
+    ):
+        scenario.sandbox = sandbox
+        now = ["paused"]
+
+        def build_toolset(ctx: RunContext) -> FunctionToolset:
+            def note() -> str:
+                return ""
+
+            tools = FunctionToolset()
+            tools.add_function(note, name=f"note_{now[0]}")
+            return tools
+
+        built = {"toolsets": [DynamicToolset(build_toolset, id="built")]}
+        parked = scenario.pause({**(paused_with() or {"durable": False}), **built})
+        now[0] = "resumed"
+        with pytest.raises(RuntimeError, match="after approval"):
+            scenario.resume({**resumed_with(), **built}, parked, fail=True)
+        now[0] = "retried"
+        scenario.offered.clear()
+
+        scenario.pause({**resumed_with(), **built}, try_number=2)
+
+        assert scenario.offered[0] == ["list_files", "note_retried", "save"]
+
+    @modes
+    def test_a_retry_does_not_replay_a_resumed_run_that_noted_no_failure(
         self, scenario, paused_with, resumed_with
     ):
+        note = _RunNote()
+        parked = scenario.pause(_with_capability(paused_with(), note))
+        note.now = "resumed"
+        # A killed worker records the run's steps and never gets to note that the run failed.
+        with (
+            patch.object(journal_module.DurableRun, "fail", autospec=True),
+            pytest.raises(RuntimeError, match="after approval"),
+        ):
+            scenario.resume(_with_capability(resumed_with(), note), parked, fail=True)
+
+        note.now = "retried"
+        scenario.pause(_with_capability(resumed_with(), note), try_number=2)
+
+        assert note.seen == ["paused", "resumed", "retried"]
+
+    @modes
+    def test_a_retry_does_not_replay_a_run_resumed_a_second_time(
+        self, scenario, park, paused_with, resumed_with
+    ):
+        scenario.gated = {"save", "list_files"}
+        note = _RunNote()
+        parked = scenario.pause(_with_capability(paused_with(), note))
+        note.now = "resumed"
+        parked = park(lambda: scenario.resume(_with_capability(resumed_with(), note), parked))
+        note.now = "resumed again"
+        with pytest.raises(RuntimeError, match="after approval"):
+            scenario.resume(_with_capability(resumed_with(), note), parked, fail=True)
+
+        note.now = "retried"
+        scenario.pause(_with_capability(resumed_with(), note), try_number=2)
+
+        assert note.seen == ["paused", "resumed", "resumed again", "retried"]
+
+    @modes
+    def test_a_retry_replays_steps_recorded_without_the_resume_mark(
+        self, scenario, paused_with, resumed_with
+    ):
+        note = _RunNote()
+        parked = scenario.pause(_with_capability(paused_with(), note))
+        note.now = "resumed"
+        with pytest.raises(RuntimeError, match="after approval"):
+            scenario.resume(_with_capability(resumed_with(), note), parked, fail=True)
+        # What an earlier version of the provider records.
+        for entry in scenario.store.data.values():
+            if isinstance(entry, dict):
+                entry.pop("after_tool_approval", None)
+
+        note.now = "retried"
+        scenario.pause(_with_capability(resumed_with(), note), try_number=2)
+
+        assert note.seen == ["paused", "resumed", "resumed"]
+
+    @pytest.mark.parametrize(
+        ("durable_kwargs", "sandbox"),
+        [
+            pytest.param({"durable": True}, True, id="durable-true"),
+            pytest.param({}, False, id="on-by-default"),
+        ],
+    )
+    def test_a_durable_run_still_replays_after_a_resume_that_failed(self, scenario, durable_kwargs, sandbox):
+        scenario.sandbox = sandbox
+        note = _RunNote()
+        kwargs = _with_capability(durable_kwargs, note)
+        parked = scenario.pause(kwargs)
+        note.now = "resumed"
+        with pytest.raises(RuntimeError, match="after approval"):
+            scenario.resume(kwargs, parked, fail=True)
+
+        note.now = "retried"
+        output = scenario.execute(kwargs, try_number=2)
+
+        assert output == "['report.md']"
+        assert note.seen == ["paused", "paused", "paused"]
+        assert (scenario.boxes["box-1"] if sandbox else scenario.files) == ["report.md"]
+
+    @sandboxes
+    @modes
+    def test_before_airflow_3_4_the_retry_fails_as_it_may_not_ask_again(
+        self, scenario, paused_with, resumed_with, sandbox
+    ):
+        scenario.sandbox = sandbox
         scenario.repeat_approval_supported = False
-        parked = scenario.pause(paused_with())
+        # Without a sandbox the default turns durable execution on, so say the paused run had it off.
+        parked = scenario.pause(paused_with() or {"durable": False})
         with pytest.raises(RuntimeError, match="after approval"):
             scenario.resume(resumed_with(), parked, fail=True)
 
@@ -4551,6 +4717,13 @@ class _ApprovalScenario:
         self.failures: list[Exception] = []
         # False before Airflow 3.4.
         self.repeat_approval_supported = True
+        # False for an agent without a sandbox capability, whose tools keep their files in ``files``.
+        self.sandbox = True
+        self.files: list[str] = []
+        # The tools that wait for approval.
+        self.gated = {"list_files"}
+        # The tools each model request was offered.
+        self.offered: list[list[str]] = []
         self._park = park
         self._monkeypatch = monkeypatch
 
@@ -4558,18 +4731,22 @@ class _ApprovalScenario:
         answer = save_then_list_files([False])
 
         def model_fn(messages, info):
+            self.offered.append(sorted(tool.name for tool in info.function_tools))
             if fail and sum(isinstance(m, ModelResponse) for m in messages) == 2:
                 raise RuntimeError("transient model failure after approval")
             return answer(messages, info)
 
+        tools = box_tools(self.boxes) if self.sandbox else _local_file_tools(self.files)
+        sandbox = [BoxSandbox(self.boxes, self.failures)] if self.sandbox else []
         op = _agent_op(
             model_fn,
             **{
                 "retries": 2,
                 **kwargs,
-                "capabilities": [*kwargs.get("capabilities", ()), BoxSandbox(self.boxes, self.failures)],
+                "capabilities": [*kwargs.get("capabilities", ()), *sandbox],
                 "toolsets": [
-                    box_tools(self.boxes).approval_required(lambda ctx, tool, args: tool.name == "list_files")
+                    tools.approval_required(lambda ctx, tool, args: tool.name in self.gated),
+                    *kwargs.get("toolsets", ()),
                 ],
             },
         )

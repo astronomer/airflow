@@ -45,7 +45,7 @@ Changelog
     that needs approval asks for it again; on Airflow 3.3, asking again fails with
     ``ToolApprovalAlreadyRequestedError``. Continuing in that sandbox needs the run to have
     recorded it and the sandbox to still exist; :ref:`durable-run-sandbox` lists what happens
-    otherwise, and what such a retry does not run again.
+    otherwise.
   * The default now leaves durable execution off for an ``AgentOperator`` or ``@task.agent``
     task with such a capability, unless the last response in ``message_history`` names an
     existing sandbox. A task instance that started an agent run under durable execution before

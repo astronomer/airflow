@@ -32,7 +32,9 @@ from the previous attempt, so that step and every step after it run live. So doe
 everything the previous attempt did after a step that raised, and, when the previous
 attempt failed on the model's answers, everything from the model's last request on. A
 tool call that raised on two attempts in a row counts as such an answer: the next retry
-asks the model again from the request that chose the call.
+asks the model again from the request that chose the call. A step recorded inside
+:func:`resumed_after_tool_approval_scope` is never replayed either: that run continued a saved
+conversation which a retry does not get, so the retry starts over.
 
 A :class:`DurableJournal` belongs to one task attempt. Each agent run in it is a
 :class:`DurableRun`, numbered in the order the runs start, with positions of its own,
@@ -91,6 +93,31 @@ StepKind = Literal["model", "tool", "other"]
 # Attempts in a row a tool call may fail before a retry asks the model again; the first retry runs
 # the same call again, in case the failure was transient.
 _TOOL_FAILURES_BEFORE_ASKING_MODEL = 2
+
+# Set in the entry of a step recorded inside ``resumed_after_tool_approval_scope``.
+_AFTER_TOOL_APPROVAL_KEY = "after_tool_approval"
+# A module global rather than a context variable: a thread that did not inherit the context, such as
+# one a tool runs an agent in, records steps of the same resumed run.
+_resumed_after_tool_approval = False
+
+
+@contextmanager
+def resumed_after_tool_approval_scope() -> Iterator[None]:
+    """
+    Mark every step recorded in the ``with`` block as one a later attempt must not replay.
+
+    For a run that continues a conversation saved while the task waited for tool approval. A retry
+    does not get that conversation and starts over, so replaying the run's steps would hand it what
+    they returned or listed partway through. The mark is written with each step, so it also holds
+    when the process is killed before it can note a failure.
+    """
+    global _resumed_after_tool_approval
+
+    previous, _resumed_after_tool_approval = _resumed_after_tool_approval, True
+    try:
+        yield
+    finally:
+        _resumed_after_tool_approval = previous
 
 
 class _ToolCall(TypedDict):
@@ -217,6 +244,8 @@ class JournalStep:
         if not self.replayable:
             return False
         entry = {"name": self.name, "kind": self.kind, "fingerprint": self.fingerprint, "payload": payload}
+        if _resumed_after_tool_approval:
+            entry[_AFTER_TOOL_APPROVAL_KEY] = True
         if self.durable_run.save(self.position, entry):
             self.durable_run.journal.stats.recorded[self.kind] += 1
             log.debug("Durable: recorded step", position=self.position, step=self.name)
@@ -378,8 +407,9 @@ class DurableRun:
         """
         Return the entry the previous attempt recorded at ``position``, without claiming it.
 
-        ``None`` when nothing usable was recorded there, no earlier attempt started the run, or
-        the run has already diverged. The entry is a dict with ``name``, ``kind``,
+        ``None`` when nothing usable was recorded there, no earlier attempt started the run,
+        the run has already diverged, or the entry was recorded inside
+        :func:`resumed_after_tool_approval_scope`. The entry is a dict with ``name``, ``kind``,
         ``fingerprint`` and ``payload``.
         """
         if not self._started_before:
@@ -389,7 +419,10 @@ class DurableRun:
             return None
         if position not in self._peeked:
             self._peeked[position] = self.journal.storage.load_step(build_step_key(self.key, position))
-        return self._peeked[position]
+        entry = self._peeked[position]
+        if entry is not None and entry.get(_AFTER_TOOL_APPROVAL_KEY):
+            return None
+        return entry
 
     def reserve(self, calls: Sequence[tuple[str, str, str | None]], *, kind: StepKind) -> None:
         """

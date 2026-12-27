@@ -39,6 +39,7 @@ from airflow.providers.common.ai.durable.journal import (
     current_journal,
     find_active_journal,
     journal_scope,
+    resumed_after_tool_approval_scope,
 )
 
 
@@ -633,6 +634,57 @@ class TestFailuresDuringReplay:
         results = [await third.run(n, kind="tool", fingerprint=n, body=lambda: ok("live")) for n in "abc"]
 
         assert results == ["a recorded", "b recorded", "c recorded"]
+
+
+class TestResumedAfterToolApproval:
+    @pytest.mark.asyncio
+    async def test_only_steps_recorded_inside_the_scope_run_again(self, memory_storage):
+        first = DurableJournal(memory_storage)
+        inside, after = first.start_run(), first.start_run()
+        with resumed_after_tool_approval_scope():
+            await inside.run("list_tools", kind="other", fingerprint=None, body=lambda: ok("recorded"))
+        await after.run("list_tools", kind="other", fingerprint=None, body=lambda: ok("recorded"))
+
+        retry = DurableJournal(memory_storage)
+        results = [
+            await retry.start_run().run("list_tools", kind="other", fingerprint=None, body=lambda: ok("live"))
+            for _ in range(2)
+        ]
+
+        assert results == ["live", "recorded"]
+
+    @pytest.mark.asyncio
+    async def test_a_second_retry_replays_what_the_first_one_recorded_past_an_old_entry(self, memory_storage):
+        async def attempt(value):
+            run = DurableJournal(memory_storage).start_run()
+            return [
+                await run.run(name, kind="tool", fingerprint=name, body=lambda: ok(value))
+                for name in ("a", "b", "c")
+            ]
+
+        with resumed_after_tool_approval_scope():
+            await attempt("resumed")
+        # The storage refuses the first retry's write, so the resumed run's first entry stays.
+        memory_storage.refuse.add(build_step_key("0", 0))
+        await attempt("first retry")
+        memory_storage.refuse.clear()
+
+        assert await attempt("second retry") == ["second retry", "first retry", "first retry"]
+
+    @pytest.mark.asyncio
+    async def test_a_step_recorded_in_a_thread_without_the_context_runs_again(self, memory_storage):
+        run = DurableJournal(memory_storage).start_run()
+
+        def record_step():
+            run.claim("a", kind="other", fingerprint=None).record("recorded")
+
+        with resumed_after_tool_approval_scope():
+            # ``run_in_executor`` does not copy the context into its thread.
+            await asyncio.get_running_loop().run_in_executor(None, record_step)
+
+        retry = DurableJournal(memory_storage).start_run()
+
+        assert await retry.run("a", kind="other", fingerprint=None, body=lambda: ok("live")) == "live"
 
 
 async def _failed_attempt_then_retry_that_diverges_at_once(memory_storage):

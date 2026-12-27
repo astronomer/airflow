@@ -281,9 +281,9 @@ uses that one.
   recorded steps and continues in a new, empty sandbox, without an error. Leave
   ``AirflowDurability`` off such an agent.
 - A journal that holds steps of a run but not its sandbox fails with ``DurableJournalError``,
-  since replaying the steps could continue in an empty sandbox. An earlier version of this
-  provider wrote such journals, and so does a resumed run that could not record its sandbox
-  (next item).
+  since nothing says which sandbox those steps worked in. An earlier version of this provider
+  wrote such journals, and so does a resumed run that could not record its sandbox (next
+  item).
 - With an ``AirflowDurability`` capability you pass yourself, a retry of a run that failed after
   it resumed from tool approval starts the agent over in the same sandbox. The model is asked
   again from the start, so it may repeat the tool calls it made before the pause; they see the
@@ -296,13 +296,6 @@ uses that one.
   until you delete the journal (:ref:`durable-journal-storage`). If the sandbox is gone or
   cannot be reached when the run resumes, that run fails, and a retry creates a new one; a
   sandbox that still exists is left behind.
-- When a run fails after it resumed from tool approval, the retry starts over but does not run
-  again a ``@durable_operation`` that a capability calls in ``before_run``: the step returns the
-  result the resumed run recorded. Likewise, when a function builds a toolset, the retry's first
-  model request offers the tools that toolset listed in the resumed run, not the ones it lists
-  now. This applies with an ``AirflowDurability`` capability you pass yourself, and to a task
-  that was waiting for approval without durable execution when you added ``durable=True``, with
-  or without a sandbox.
 
 .. _durable-toolset-ids:
 
@@ -605,6 +598,9 @@ The journal records:
   so a retry neither charges the spend twice nor pays for a summary again, unless the
   summary follows a tool set to run on every attempt.
 
+This list does not promise a replay for a run that continued a saved conversation after tool
+approval; :ref:`durable-approvals` says what a retry of one runs again.
+
 A tool that raises ``ModelRetry``, ``ToolFailed``, ``ApprovalRequired`` or
 ``CallDeferred`` replays as the same signal; how approvals and reviews replay is in
 :ref:`durable-approvals`. A deferred tool (``CallDeferred``) fails the task with
@@ -773,6 +769,19 @@ reviewer's answer is recorded as a step, so a retry does not ask again, and repl
 approved call that returned instead of running it twice. :ref:`tool-approval-durable` lists
 the exceptions. A task that paused before an upgrade turned durable execution on by
 default resumes the way it paused, without a journal.
+
+With an ``AirflowDurability`` capability you pass yourself, and for a task that was waiting
+for approval without durable execution when you added ``durable=True``, the resumed run
+continues the saved conversation and records its steps in the journal. If it fails, the retry
+does not get that conversation: it starts the agent over and replays none of those steps, even
+when the worker was killed before it could note the failure. The model is asked again, tool
+calls run again, a ``@durable_operation`` that a capability calls in ``before_run`` runs again,
+and a toolset a function builds is listed again, so their side effects happen again. A tool
+that needs approval asks for it again. On Airflow 3.3, where a task instance can ask only
+once, asking again fails with ``ToolApprovalAlreadyRequestedError``, with or without a
+sandbox; :ref:`durable-run-sandbox` covers what happens to a sandbox. A task that paused with
+the operator's durable execution on, through ``durable=True`` or by default, replays as
+usual.
 
 With ``enable_hitl_review``, the first output and each regeneration after feedback are
 runs in the same journal. On Airflow 3.3 and later a retry applies the feedback the
