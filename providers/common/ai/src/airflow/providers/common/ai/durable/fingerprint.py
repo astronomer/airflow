@@ -94,6 +94,7 @@ fingerprinted.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import datetime
 import enum
 import hashlib
@@ -119,9 +120,11 @@ from airflow.providers.common.ai.utils.task_logger import get_task_logger
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from pydantic_ai.durable_exec._workspace import WorkspaceCall
     from pydantic_ai.messages import ModelMessage
     from pydantic_ai.settings import ModelSettings
     from pydantic_ai.tools import DeferredToolRequests
+    from pydantic_ai.workspaces import WorkspaceRef
 
 log = get_task_logger()
 
@@ -685,3 +688,14 @@ def fingerprint_deferred_tool_requests(requests: DeferredToolRequests) -> str | 
     if any(fingerprint is None for pending in calls.values() for fingerprint in pending):
         return None
     return _digest(calls)
+
+
+def fingerprint_workspace_call(call: WorkspaceCall, ref: WorkspaceRef | None) -> str:
+    """Fingerprint a workspace call and the workspace it is made on, so its answer never replays for another."""
+    return _digest(
+        {
+            **dataclasses.asdict(call),
+            "data": call.data.hex(),
+            "ref": None if ref is None else dataclasses.asdict(ref),
+        }
+    )

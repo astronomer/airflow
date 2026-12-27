@@ -34,7 +34,8 @@ from unittest import mock
 import pytest
 from pydantic import BaseModel
 from pydantic_ai import Agent, CancellationToken, RunContext
-from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, SetToolMetadata, durable_operation
+from pydantic_ai.durable_exec import CapabilityOperationId
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelRetry, UnexpectedModelBehavior
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
@@ -52,13 +53,19 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
 
-from airflow.providers.common.ai.durable import AirflowDurability
-from airflow.providers.common.ai.durable.base import RUNS_KEY
+from airflow.providers.common.ai.durable import (
+    AirflowDurability,
+    journal as journal_module,
+    storage as storage_module,
+)
+from airflow.providers.common.ai.durable.base import RUNS_KEY, build_run_workspace_key
 from airflow.providers.common.ai.durable.capability import (
     _get_callable_toolset_id,
     _give_durable_ids,
     _GivenIds,
+    _is_sandbox_ensure,
     _JournalCodec,
 )
 from airflow.providers.common.ai.durable.fingerprint import fingerprint_model_request
@@ -72,8 +79,16 @@ from airflow.providers.common.ai.durable.member_stamp import MemberStampingModel
 from airflow.providers.common.ai.exceptions import DurableJournalError, SQLToolsetConnectionError
 from airflow.providers.common.ai.toolsets.sql import SQLToolset
 from airflow.providers.common.ai.utils.toolset_base import AirflowToolset, ensure_masked
-from airflow.providers.common.compat.sdk import AirflowFailException
+from airflow.providers.common.compat.sdk import AirflowFailException, ObjectStoragePath
 
+from tests_common.test_utils.version_compat import AIRFLOW_V_3_1_PLUS
+from unit.common.ai.box_sandbox import (
+    Box,
+    BoxSandbox,
+    box_tools,
+    build_box_history,
+    save_then_list_files,
+)
 from unit.common.ai.durable.memory_storage import MemoryStorage
 from unit.common.ai.sqlite_connection import create_orders_table, run_sql, sqlite_connection
 from unit.common.ai.tool_parts import is_tool_result, is_tool_retry
@@ -2495,3 +2510,328 @@ class TestFallbackChainEdits:
             (call.args[0], call.kwargs["exclude_response_model_id"])
             for call in mock_fingerprint_model_request.call_args_list
         ] == expected
+
+
+class TestWorkspaceCallsFromHooks:
+    """A capability hook's ``ctx.workspace`` calls are steps of the run."""
+
+    @staticmethod
+    def _agent(tmp_path, seen: list[str], path: list[str], fail: list[bool] | None = None) -> Agent:
+        """An agent whose hook writes and reads a file, and whose first model request fails."""
+
+        class ReadsWorkspace(AbstractCapability[Any]):
+            async def before_model_request(self, ctx, request_context):
+                await ctx.workspace.write_bytes("written", path[0].encode())
+                try:
+                    seen.append((await ctx.workspace.read_bytes(path[0])).decode())
+                except FileNotFoundError:
+                    seen.append("missing")
+                return request_context
+
+        fail = [True] if fail is None else fail
+
+        def model_fn(messages, info):
+            if fail[0]:
+                fail[0] = False
+                raise RuntimeError("transient model failure")
+            return ModelResponse(parts=[TextPart("done")])
+
+        return Agent(
+            FunctionModel(model_fn),
+            name="analyst",
+            capabilities=[AirflowDurability(), LocalWorkspace(tmp_path), ReadsWorkspace()],
+        )
+
+    @pytest.mark.parametrize(
+        ("second_path", "expected"),
+        [
+            pytest.param("a.txt", ["first", "first"], id="same-call-replays"),
+            pytest.param("b.txt", ["first", "other"], id="another-call-runs"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_retry_replays_only_the_same_call(self, memory_storage, tmp_path, second_path, expected):
+        (tmp_path / "a.txt").write_text("first")
+        (tmp_path / "b.txt").write_text("other")
+        seen: list[str] = []
+        path = ["a.txt"]
+        agent = self._agent(tmp_path, seen, path)
+
+        with pytest.raises(RuntimeError, match="transient"):
+            await attempt(memory_storage, agent)
+        (tmp_path / "a.txt").write_text("changed")
+        path[0] = second_path
+
+        assert (await attempt(memory_storage, agent)).output == "done"
+        assert seen == expected
+        assert (tmp_path / "written").read_text() == second_path
+
+    @pytest.mark.asyncio
+    async def test_a_retry_in_another_workspace_runs_its_calls_there(self, memory_storage, tmp_path):
+        old, new = tmp_path / "old", tmp_path / "new"
+        for directory in (old, new):
+            directory.mkdir()
+            (directory / "a.txt").write_text(directory.name)
+        seen: list[str] = []
+        path = ["a.txt"]
+
+        fail = [True]
+        with pytest.raises(RuntimeError, match="transient"):
+            await attempt(memory_storage, self._agent(old, seen, path, fail))
+
+        assert (await attempt(memory_storage, self._agent(new, seen, path, fail))).output == "done"
+        assert seen == ["old", "new"]
+        assert (new / "written").read_text() == "a.txt"
+
+    @pytest.mark.asyncio
+    async def test_a_call_that_returned_an_error_runs_again(self, memory_storage, tmp_path):
+        seen: list[str] = []
+        agent = self._agent(tmp_path, seen, ["a.txt"])
+
+        with pytest.raises(RuntimeError, match="transient"):
+            await attempt(memory_storage, agent)
+        (tmp_path / "a.txt").write_text("here")
+
+        assert (await attempt(memory_storage, agent)).output == "done"
+        assert seen == ["missing", "here"]
+
+
+class TestSandboxAcrossAttempts:
+    """The sandbox a capability creates for a run is recorded, and a retry continues in it."""
+
+    @staticmethod
+    def _agent(model_fn, boxes: dict[str, list[str]], failures: list[Exception] | None = None) -> Agent:
+        return Agent(
+            FunctionModel(model_fn),
+            name="analyst",
+            toolsets=[box_tools(boxes)],
+            capabilities=[AirflowDurability(), BoxSandbox(boxes, failures)],
+        )
+
+    @pytest.fixture(params=["memory", "file"])
+    def task_storage(self, request, tmp_path):
+        if request.param == "memory":
+            yield MemoryStorage()
+            return
+        with mock.patch.object(
+            storage_module, "_get_base_path", autospec=True, return_value=ObjectStoragePath(tmp_path.as_uri())
+        ):
+            yield storage_module.DurableStorage(dag_id="d", task_id="t", run_id="r", map_index=-1)
+
+    @pytest.mark.asyncio
+    async def test_a_plain_task_continues_in_its_sandbox_and_leaves_nothing(self, task_storage, monkeypatch):
+        boxes: dict[str, list[str]] = {}
+        agent = self._agent(save_then_list_files([True]), boxes)
+        outputs = []
+
+        for try_number in (1, 2):
+            monkeypatch.setattr(journal_module, "_task_journal", None)
+            context = {"task_instance": mock.MagicMock(spec=["id"], id=f"ti-{try_number}")}
+            with (
+                mock.patch.object(journal_module, "get_current_context", autospec=True, return_value=context),
+                mock.patch.object(
+                    journal_module, "build_task_storage", autospec=True, return_value=task_storage
+                ),
+            ):
+                if try_number == 1:
+                    with pytest.raises(RuntimeError, match="transient"):
+                        await agent.run("go")
+                    assert task_storage.load_step(build_run_workspace_key(0))["ref"]["id"] == "box-1"
+                else:
+                    outputs.append((await agent.run("go")).output)
+
+        assert outputs == ["['report.md']"]
+        assert boxes == {"box-1": ["report.md"]}
+        assert task_storage.load_step(build_run_workspace_key(0)) is None
+        assert task_storage.load_step(RUNS_KEY) is None
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            # pydantic-ai returns the first as data in the operation's result, and raises the second.
+            pytest.param(WorkspaceUnavailableError("no capacity"), id="returned-in-the-result"),
+            pytest.param(ConnectionError("no capacity"), id="raised"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_sandbox_that_could_not_be_created_is_not_recorded(self, memory_storage, error):
+        boxes: dict[str, list[str]] = {}
+        agent = self._agent(save_then_list_files([False]), boxes, failures=[error])
+
+        with pytest.raises(type(error), match="no capacity"):
+            await attempt(memory_storage, agent)
+
+        assert build_run_workspace_key(0) not in memory_storage.entries
+        assert (await attempt(memory_storage, agent)).output == "['report.md']"
+        assert boxes == {"box-1": ["report.md"]}
+
+    @pytest.mark.asyncio
+    async def test_a_sandbox_that_could_not_be_recorded_fails_the_attempt(self, memory_storage):
+        boxes: dict[str, list[str]] = {}
+        model_fn = mock.MagicMock(spec=save_then_list_files([False]))
+        agent = self._agent(model_fn, boxes)
+        memory_storage.refuse.add(build_run_workspace_key(0))
+
+        with pytest.raises(OSError, match="could not record the box sandbox 'box-1'"):
+            await attempt(memory_storage, agent)
+
+        model_fn.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            pytest.param({}, id="empty"),
+            pytest.param({"ref": None, "text": "/workspace"}, id="no-ref"),
+            pytest.param({"ref": {"provider": "box", "id": "box-1"}, "text": []}, id="does-not-load"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_an_unreadable_record_fails_without_creating_a_sandbox(self, memory_storage, entry):
+        boxes: dict[str, list[str]] = {}
+        memory_storage.save_step(RUNS_KEY, {"runs": ["0"]})
+        memory_storage.save_step(build_run_workspace_key(0), entry)
+
+        with pytest.raises(DurableJournalError, match="sandbox record it cannot read"):
+            await attempt(memory_storage, self._agent(save_then_list_files([False]), boxes))
+
+        assert boxes == {}
+
+    @pytest.mark.asyncio
+    async def test_parallel_runs_each_continue_in_their_own_sandbox(self, memory_storage):
+        boxes: dict[str, list[str]] = {}
+        failed: set[str] = set()
+
+        def model_fn(messages, info):
+            prompt = messages[0].parts[-1].content
+            match responses_so_far(messages):
+                case 0:
+                    return ModelResponse(parts=[ToolCallPart("save", {"name": prompt})])
+                case 1 if prompt not in failed:
+                    failed.add(prompt)
+                    raise RuntimeError("transient model failure")
+                case 1:
+                    return ModelResponse(parts=[ToolCallPart("list_files", {})])
+            return ModelResponse(parts=[TextPart(str(tool_returns(messages)[-1].content))])
+
+        agent = self._agent(model_fn, boxes)
+
+        async def run_both() -> list[Any]:
+            with journal_scope(DurableJournal(memory_storage)):
+                return await asyncio.gather(agent.run("a"), agent.run("b"), return_exceptions=True)
+
+        assert [type(result) for result in await run_both()] == [RuntimeError, RuntimeError]
+        assert [result.output for result in await run_both()] == ["['a']", "['b']"]
+        assert boxes == {"box-1": ["a"], "box-2": ["b"]}
+
+    @pytest.mark.asyncio
+    async def test_a_retried_run_does_not_continue_in_a_fallback_agents_sandbox(self, memory_storage):
+        boxes: dict[str, list[str]] = {}
+        first = self._agent(
+            save_then_list_files([False]), boxes, failures=[WorkspaceUnavailableError("no capacity")]
+        )
+        fallback = self._agent(save_then_list_files([True]), boxes)
+
+        with journal_scope(DurableJournal(memory_storage)):
+            with pytest.raises(WorkspaceUnavailableError, match="no capacity"):
+                await first.run("go")
+            with pytest.raises(RuntimeError, match="transient"):
+                await fallback.run("go")
+
+        assert (await attempt(memory_storage, first)).output == "['report.md']"
+        assert boxes == {"box-1": ["report.md"], "box-2": ["report.md"]}
+
+    @pytest.mark.parametrize("provider", ["local", "windows", "ssh"])
+    @pytest.mark.asyncio
+    async def test_a_workspace_that_is_the_same_on_every_attempt_is_not_recorded(
+        self, memory_storage, tmp_path, provider
+    ):
+        class FixedWorkspace(AbstractCapability[Any]):
+            def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> Box:
+                return Box(boxes, WorkspaceRef(provider=provider, id=str(tmp_path)))
+
+        boxes: dict[str, list[str]] = {str(tmp_path): []}
+        agent = Agent(
+            FunctionModel(save_then_list_files([True])),
+            name="analyst",
+            toolsets=[box_tools(boxes)],
+            capabilities=[
+                AirflowDurability(),
+                LocalWorkspace(tmp_path) if provider == "local" else FixedWorkspace(),
+            ],
+        )
+
+        with pytest.raises(RuntimeError, match="transient"):
+            await attempt(memory_storage, agent)
+
+        assert memory_storage.steps()
+        assert build_run_workspace_key(0) not in memory_storage.entries
+
+    @staticmethod
+    def _save_once(fail: bool, seen: Callable[[], Any] = lambda: None):
+        """After a history with one response of its own: write ``report.md``, then answer or fail."""
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen()
+            if responses_so_far(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart("save", {"name": "report.md"})])
+            if fail:
+                raise RuntimeError("transient model failure")
+            return ModelResponse(parts=[TextPart("done")])
+
+        return model_fn
+
+    @pytest.mark.asyncio
+    async def test_a_sandbox_the_history_names_is_recorded_until_the_run_succeeds(self, memory_storage):
+        boxes: dict[str, list[str]] = {"box-1": []}
+        recorded: list[Any] = []
+        model_fn = self._save_once(
+            False, lambda: recorded.append(memory_storage.entries.get(build_run_workspace_key(0)))
+        )
+
+        with journal_scope(DurableJournal(memory_storage, clean_up_after_run=True)):
+            await self._agent(model_fn, boxes).run("go", message_history=build_box_history("box-1"))
+
+        assert [entry and entry["ref"]["id"] for entry in recorded] == ["box-1", "box-1"]
+        assert memory_storage.entries == {}
+
+    @pytest.mark.asyncio
+    async def test_the_sandbox_the_history_names_wins_over_the_recorded_one(self, memory_storage):
+        boxes: dict[str, list[str]] = {"box-1": [], "box-2": []}
+
+        for box in boxes:
+            agent = self._agent(self._save_once(True), boxes)
+            with pytest.raises(RuntimeError, match="transient"):
+                await attempt(memory_storage, agent, message_history=build_box_history(box))
+            assert memory_storage.entries[build_run_workspace_key(0)]["ref"]["id"] == box
+
+        assert boxes == {"box-1": ["report.md"], "box-2": ["report.md"]}
+
+    @pytest.mark.skipif(
+        not AIRFLOW_V_3_1_PLUS,
+        reason="caplog only supports structured assertions under structlog, from Airflow 3.1+",
+    )
+    @pytest.mark.asyncio
+    async def test_a_run_goes_on_when_the_sandbox_its_history_names_cannot_be_recorded(
+        self, memory_storage, caplog
+    ):
+        boxes: dict[str, list[str]] = {"box-1": []}
+        memory_storage.refuse.add(build_run_workspace_key(0))
+        agent = self._agent(self._save_once(False), boxes)
+
+        result = await attempt(memory_storage, agent, message_history=build_box_history("box-1"))
+
+        assert result.output == "done"
+        assert boxes == {"box-1": ["report.md"]}
+        assert {
+            "event": "Durable: could not record the sandbox this run continues in; if the run fails, a "
+            "retry that takes no sandbox from its message history may fail too",
+            "log_level": "warning",
+            "provider": "box",
+            "sandbox_id": "box-1",
+        } in caplog
+
+    def test_an_unrecognized_workspace_operation_is_refused(self):
+        with pytest.raises(DurableJournalError, match="does not recognize"):
+            _is_sandbox_ensure(
+                CapabilityOperationId(capability_id="workspace", operation="call"), ("ensure",)
+            )

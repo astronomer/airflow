@@ -39,6 +39,11 @@ def build_run_meta_key(run: str | int) -> str:
     return f"{DURABLE_KEY_PREFIX}run_{run}_meta"
 
 
+def build_run_workspace_key(run: str | int) -> str:
+    """Build the journal key for the sandbox the agent run ``run`` works in."""
+    return f"{DURABLE_KEY_PREFIX}run_{run}_workspace"
+
+
 # Holds the id the task's agent run keeps on every attempt; see ``DurableJournal.get_run_id``.
 RUN_ID_KEY = f"{DURABLE_KEY_PREFIX}run_id"
 
