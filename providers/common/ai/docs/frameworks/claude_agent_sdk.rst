@@ -124,8 +124,14 @@ When ``run()`` returns, the task log shows ``input_tokens``, ``output_tokens`` a
 ``input_tokens`` includes cached tokens. These are running totals for the session, so on a
 ``ClaudeSDKClient`` used for several turns they include the earlier ones. A resumed or forked
 session may include earlier usage too, depending on the CLI version, and ``/clear`` starts
-the totals over. They can mix several models, so one model's rate does not price them. A run
-that raises logs no usage, though its tokens were still spent.
+the totals over. They can mix several models, so one model's rate does not price them.
+
+When ``run()`` raises after the SDK sent a result carrying ``model_usage``, a
+``run failed (session totals)`` line shows the totals of the latest result, without any
+tokens spent after it. A run that stops before receiving a result logs no usage, such as
+when a tool failure ends it mid-turn, when it is cancelled or times out, or when the
+stream ends without one. Neither does a run whose latest result has no ``model_usage``.
+Tokens may still have been spent.
 
 When a tool fails
 -------------------

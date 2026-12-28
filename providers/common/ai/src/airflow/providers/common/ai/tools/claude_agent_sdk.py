@@ -121,7 +121,15 @@ def _describe_error_result(result: ResultMessage) -> str:
     return f"The Claude Agent SDK run ended with an error result ({', '.join(details)})."
 
 
-def _log_usage(result: ResultMessage) -> None:
+def _log_failed_usage(result: ResultMessage) -> None:
+    """Log a failed run's tokens without letting a logging error replace the run's own exception."""
+    try:
+        _log_usage(result, outcome="failed")
+    except Exception:
+        log.warning("Could not log the token usage of the failed run", exc_info=True)
+
+
+def _log_usage(result: ResultMessage, *, outcome: str = "complete") -> None:
     """
     Log the tokens of ``result.model_usage``.
 
@@ -140,7 +148,7 @@ def _log_usage(result: ResultMessage) -> None:
         output_tokens=sum(m["outputTokens"] for m in models),
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
-        label="run complete (session totals)",
+        label=f"run {outcome} (session totals)",
     )
 
 
@@ -300,8 +308,8 @@ class AirflowTools:
         state = _Run()
         self._run = state
         raised = True
+        result: ResultMessage | None = None
         try:
-            result: ResultMessage | None = None
             # Each turn yields its own ResultMessage; keep the first error so a later success
             # cannot mask it.
             error_result: ResultMessage | None = None
@@ -327,6 +335,9 @@ class AirflowTools:
             return result
         finally:
             try:
+                # Before the close: a second cancellation can interrupt that await.
+                if raised and result is not None:
+                    _log_failed_usage(result)
                 await close_stream(messages)
             except Exception as e:
                 if not raised:

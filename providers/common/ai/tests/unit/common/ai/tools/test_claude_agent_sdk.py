@@ -31,7 +31,14 @@ import pytest
 
 pytest.importorskip("claude_agent_sdk")
 
-from claude_agent_sdk import AssistantMessage, Message, ResultMessage, TextBlock, UserMessage
+from claude_agent_sdk import (
+    AssistantMessage,
+    Message,
+    ProcessError,
+    ResultMessage,
+    TextBlock,
+    UserMessage,
+)
 from pydantic_ai.exceptions import ModelRetry
 
 from airflow.providers.common.ai.exceptions import MCPToolsetNotSupportedError
@@ -478,7 +485,7 @@ class TestRun:
             await tools.run(_cli_ends_right_after_the_failure())
 
     @pytest.mark.asyncio
-    async def test_any_other_failure_fails_the_run_at_the_next_message(self):
+    async def test_any_other_failure_fails_the_run_at_the_next_message(self, caplog):
         """
         The handler answers the model within the turn -- ``ran`` has one call, and the model
         did read the masked failure -- but ``run`` still raises at the next message rather
@@ -487,10 +494,115 @@ class TestRun:
         ran: list[dict[str, Any]] = []
         tools, handlers = _build_tools(_tool(PermissionError("role cannot read orders"), ran))
 
-        with pytest.raises(ToolCallError, match="PermissionError: role cannot read orders"):
+        with (
+            caplog.at_level(logging.INFO),
+            pytest.raises(ToolCallError, match="PermissionError: role cannot read orders"),
+        ):
             await tools.run(_fake_cli(handlers, [[("lookup", {"key": "a"})]]))
 
         assert len(ran) == 1
+        # The run stops before its ResultMessage, so there is no usage to log.
+        assert _usage_events(caplog) == []
+        assert "Could not log the token usage of the failed run" not in caplog.messages
+
+    @pytest.mark.parametrize(
+        ("steps", "error", "expected"),
+        [
+            pytest.param(
+                [_result_message(is_error=True, model_usage={"claude-test": _model_usage()})],
+                RuntimeError,
+                ["LLM run failed (session totals): input_tokens=10, output_tokens=3, total_tokens=13"],
+                id="error-result",
+            ),
+            pytest.param(
+                [
+                    _result_message(is_error=True, model_usage={"claude-test": _model_usage()}),
+                    ProcessError("Command failed", exit_code=1),
+                ],
+                ProcessError,
+                ["LLM run failed (session totals): input_tokens=10, output_tokens=3, total_tokens=13"],
+                id="stream-raises-after-error-result",
+            ),
+            pytest.param(
+                [
+                    _result_message(is_error=True, model_usage={"claude-test": _model_usage()}),
+                    _result_message(model_usage={"claude-test": _model_usage(inputTokens=40)}),
+                ],
+                RuntimeError,
+                ["LLM run failed (session totals): input_tokens=40, output_tokens=3, total_tokens=43"],
+                id="latest-result-wins",
+            ),
+            pytest.param(
+                [_result_message(model_usage={"claude-test": _model_usage()}), asyncio.CancelledError()],
+                asyncio.CancelledError,
+                ["LLM run failed (session totals): input_tokens=10, output_tokens=3, total_tokens=13"],
+                id="cancelled",
+            ),
+            pytest.param(
+                [_result_message(is_error=True)],
+                RuntimeError,
+                [],
+                id="result-without-model-usage",
+            ),
+            pytest.param([_assistant_message()], RuntimeError, [], id="no-result"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_failed_run_logs_the_latest_usage_it_received(self, caplog, steps, error, expected):
+        tools, _ = _build_tools()
+
+        async def _stream() -> AsyncIterator[Message]:
+            for step in steps:
+                if isinstance(step, BaseException):
+                    raise step
+                yield step
+
+        with caplog.at_level(logging.INFO), pytest.raises(error):
+            await tools.run(_stream())
+
+        assert _usage_events(caplog) == expected
+        assert "Could not log the token usage of the failed run" not in caplog.messages
+
+    @mock.patch(f"{MODULE}.log_framework_usage", autospec=True, side_effect=RuntimeError("log handler broke"))
+    @pytest.mark.asyncio
+    async def test_a_failure_to_log_usage_does_not_replace_the_runs_failure(self, mock_log_usage, caplog):
+        tools, handlers = _build_tools(_tool(PermissionError("role cannot read orders")))
+        closed: list[bool] = []
+
+        async def _stream() -> AsyncIterator[Message]:
+            try:
+                yield _assistant_message()
+                await handlers["lookup"]({"key": "a"})
+                yield _result_message(model_usage={"claude-test": _model_usage()})
+            finally:
+                closed.append(True)
+
+        stream = _stream()
+        with pytest.raises(ToolCallError, match="PermissionError"):
+            await tools.run(stream)
+
+        mock_log_usage.assert_called_once()
+        assert "Could not log the token usage of the failed run" in caplog.messages
+        assert closed == [True]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_runs_usage_is_logged_when_closing_the_stream_also_fails(self, caplog):
+        tools, handlers = _build_tools(_tool(PermissionError("role cannot read orders")))
+
+        async def _stream() -> AsyncIterator[Message]:
+            try:
+                yield _assistant_message()
+                await handlers["lookup"]({"key": "a"})
+                yield _result_message(model_usage={"claude-test": _model_usage()})
+            finally:
+                raise OSError("close failed")
+
+        with caplog.at_level(logging.INFO), pytest.raises(ToolCallError, match="PermissionError"):
+            await tools.run(_stream())
+
+        assert _usage_events(caplog) == [
+            "LLM run failed (session totals): input_tokens=10, output_tokens=3, total_tokens=13"
+        ]
 
     @pytest.mark.asyncio
     async def test_a_failure_in_one_turn_stops_the_stream_before_the_next_turn_starts(self):
