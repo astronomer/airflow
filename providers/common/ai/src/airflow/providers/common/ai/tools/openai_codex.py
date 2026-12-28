@@ -203,7 +203,15 @@ def _find_final_response(items: list[ThreadItem]) -> str | None:
     return last_unphased
 
 
-def _log_usage(usage: ThreadTokenUsage) -> None:
+def _log_failed_usage(usage: ThreadTokenUsage) -> None:
+    """Log a failed run's tokens without letting a logging error replace the run's own exception."""
+    try:
+        _log_usage(usage, outcome="failed")
+    except Exception:
+        log.warning("Could not log the token usage of the failed run", exc_info=True)
+
+
+def _log_usage(usage: ThreadTokenUsage, *, outcome: str = "complete") -> None:
     # ``total`` covers the thread so far; ``last`` only its latest model request.
     total = usage.total
     log_framework_usage(
@@ -213,7 +221,7 @@ def _log_usage(usage: ThreadTokenUsage) -> None:
         total_tokens=total.total_tokens,
         cache_read_tokens=total.cached_input_tokens,
         cache_write_tokens=total.cache_write_input_tokens,
-        label="run complete (thread totals)",
+        label=f"run {outcome} (thread totals)",
     )
 
 
@@ -503,9 +511,9 @@ class AirflowTools:
         raised = True
         completed: TurnCompletedNotification | None = None
         interrupted = False
+        usage: ThreadTokenUsage | None = None
         try:
             items: list[ThreadItem] = []
-            usage: ThreadTokenUsage | None = None
             async for event in events:
                 payload = event.payload
                 if isinstance(payload, ItemCompletedNotification) and payload.turn_id == turn.id:
@@ -550,6 +558,9 @@ class AirflowTools:
             raise
         finally:
             try:
+                # Before the close: a second cancellation can interrupt that await.
+                if raised and usage is not None:
+                    _log_failed_usage(usage)
                 await close_stream(events)
             except Exception as e:
                 if not raised:
