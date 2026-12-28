@@ -26,7 +26,7 @@ description: |
     asynchronously from Airflow, plus direct message and token-counting helpers.
 
 state: ready
-lifecycle: incubation
+lifecycle: production
 source-date-epoch: 1795014796
 
 # Note that those versions are maintained by release manager - do not update them manually
