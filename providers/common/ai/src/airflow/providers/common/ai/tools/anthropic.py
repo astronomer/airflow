@@ -140,13 +140,17 @@ class AirflowTools:
             while the model was still calling tools.
         """
         usages: list[BetaUsage] = []
-        with _run() as turn:
-            for message in runner:
-                usages.append(message.usage)
-                with turn(message.id):
-                    if _runs_tools(message):
-                        runner.generate_tool_call_response()
-        answer = _answer(runner.until_done())
+        try:
+            with _run() as turn:
+                for message in runner:
+                    usages.append(message.usage)
+                    with turn(message.id):
+                        if _runs_tools(message):
+                            runner.generate_tool_call_response()
+            answer = _answer(runner.until_done())
+        except BaseException:
+            _log_failed_usage(usages)
+            raise
         _log_usage(usages)
         return answer
 
@@ -185,18 +189,30 @@ class AsyncAirflowTools:
             while the model was still calling tools.
         """
         usages: list[BetaUsage] = []
-        with _run() as turn:
-            async for message in runner:
-                usages.append(message.usage)
-                with turn(message.id):
-                    if _runs_tools(message):
-                        await runner.generate_tool_call_response()
-        answer = _answer(await runner.until_done())
+        try:
+            with _run() as turn:
+                async for message in runner:
+                    usages.append(message.usage)
+                    with turn(message.id):
+                        if _runs_tools(message):
+                            await runner.generate_tool_call_response()
+            answer = _answer(await runner.until_done())
+        except BaseException:
+            _log_failed_usage(usages)
+            raise
         _log_usage(usages)
         return answer
 
 
-def _log_usage(usages: list[BetaUsage]) -> None:
+def _log_failed_usage(usages: list[BetaUsage]) -> None:
+    """Log a failed run's tokens without letting a logging error replace the run's own exception."""
+    try:
+        _log_usage(usages, outcome="failed")
+    except Exception:
+        log.warning("Could not log the token usage of the failed run", exc_info=True)
+
+
+def _log_usage(usages: list[BetaUsage], *, outcome: str = "complete") -> None:
     """Log the tokens of every model turn of a run, which the final message alone does not carry."""
     entries: list[Any] = []
     for usage in usages:
@@ -216,6 +232,7 @@ def _log_usage(usages: list[BetaUsage]) -> None:
         output_tokens=sum(entry.output_tokens for entry in entries),
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
+        label=f"run {outcome}",
     )
 
 

@@ -30,7 +30,13 @@ import pytest
 pytest.importorskip("anthropic")
 
 import httpx2
-from anthropic import Anthropic, AsyncAnthropic, DefaultAsyncHttpxClient, DefaultHttpxClient
+from anthropic import (
+    Anthropic,
+    AsyncAnthropic,
+    BadRequestError,
+    DefaultAsyncHttpxClient,
+    DefaultHttpxClient,
+)
 from anthropic.types.beta import BetaTextBlock
 from pydantic_ai.exceptions import ModelRetry
 
@@ -55,7 +61,8 @@ class _ScriptedModel:
 
     With a ``stop_reason`` other than ``tool_use``, the first turn asks for the tool but ends
     with that reason, and any later turn answers without asking again. ``per_turn`` is how
-    many calls each asking turn makes at once.
+    many calls each asking turn makes at once. ``failures`` maps a turn number to the HTTP
+    status that turn answers with, or to the exception its request raises.
     """
 
     def __init__(
@@ -67,8 +74,10 @@ class _ScriptedModel:
         stop_reason: str = "tool_use",
         per_turn: int = 1,
         usages: list[dict[str, Any] | None] | None = None,
+        failures: dict[int, int | BaseException] | None = None,
     ) -> None:
         self.usages = usages
+        self.failures = failures or {}
         self.tool_name = tool_name
         self.tool_input = tool_input
         self.calls = calls
@@ -92,6 +101,12 @@ class _ScriptedModel:
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(json.loads(request.content))
         turn = len(self.requests)
+        failure = self.failures.get(turn)
+        if isinstance(failure, BaseException):
+            raise failure
+        if failure is not None:
+            error = {"type": "invalid_request_error", "message": "rejected"}
+            return httpx2.Response(failure, json={"type": "error", "error": error})
         results = self.results()
         if len(results) < self.calls and (turn == 1 or self.stop_reason == "tool_use"):
             content = [
@@ -333,6 +348,87 @@ class TestRun:
 
         assert _answer(message) is not None
         assert _usage_events(caplog) == []
+
+    @pytest.mark.parametrize(
+        ("model_options", "tool_result", "runner_options", "error", "expected"),
+        [
+            pytest.param(
+                {},
+                PermissionError("role cannot read orders"),
+                {},
+                ToolCallError,
+                ["LLM run failed: input_tokens=10, output_tokens=3, total_tokens=13"],
+                id="tool-failure",
+            ),
+            pytest.param(
+                {"calls": 5},
+                ToolResult("ran"),
+                {"max_iterations": 2},
+                ToolRunnerMaxIterationsError,
+                ["LLM run failed: input_tokens=30, output_tokens=8, total_tokens=38"],
+                id="max-iterations",
+            ),
+            pytest.param(
+                {"failures": {2: 400}},
+                ToolResult("ran"),
+                {},
+                BadRequestError,
+                ["LLM run failed: input_tokens=10, output_tokens=3, total_tokens=13"],
+                id="later-request-rejected",
+            ),
+            pytest.param(
+                {"failures": {2: asyncio.CancelledError()}},
+                ToolResult("ran"),
+                {},
+                asyncio.CancelledError,
+                ["LLM run failed: input_tokens=10, output_tokens=3, total_tokens=13"],
+                id="cancelled",
+            ),
+            pytest.param(
+                {"failures": {1: 400}},
+                ToolResult("ran"),
+                {},
+                BadRequestError,
+                [],
+                id="first-request-rejected",
+            ),
+            pytest.param(
+                {"calls": 5, "usages": [{"input_tokens": 10, "output_tokens": 3}, {"input_tokens": 20}]},
+                ToolResult("ran"),
+                {"max_iterations": 2},
+                ToolRunnerMaxIterationsError,
+                [],
+                id="no-output-tokens",
+            ),
+        ],
+    )
+    def test_a_failed_run_logs_the_usage_of_the_turns_it_received(
+        self, run_agent, caplog, model_options, tool_result, runner_options, error, expected
+    ):
+        usages = [{"input_tokens": 10, "output_tokens": 3}, {"input_tokens": 20, "output_tokens": 5}]
+        model = _ScriptedModel("lookup", {"key": "a"}, **{"usages": usages, **model_options})
+
+        with caplog.at_level(logging.INFO), pytest.raises(error):
+            run_agent(model, _tool(tool_result), **runner_options)
+
+        assert _usage_events(caplog) == expected
+        assert "Could not log the token usage of the failed run" not in caplog.messages
+
+    @patch(
+        "airflow.providers.common.ai.tools.anthropic.log_framework_usage",
+        autospec=True,
+        side_effect=RuntimeError("log handler broke"),
+    )
+    def test_a_failure_to_log_usage_does_not_replace_the_runs_failure(
+        self, mock_log_usage, run_agent, caplog
+    ):
+        model = _ScriptedModel("lookup", {"key": "a"})
+
+        with pytest.raises(ToolCallError, match="PermissionError"):
+            run_agent(model, _tool(PermissionError("role cannot read orders")))
+
+        mock_log_usage.assert_called_once()
+        assert "Could not log the token usage of the failed run" in caplog.messages
 
     def test_the_model_reads_a_toolset_result(self, run_agent):
         ts = SQLToolset("pg_default")

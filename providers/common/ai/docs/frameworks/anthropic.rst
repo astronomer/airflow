@@ -102,8 +102,12 @@ When ``run()`` returns, the task log shows the run's ``input_tokens``, ``output_
 ``total_tokens``, summed over every model turn. ``input_tokens`` includes cached tokens.
 The totals cover every model that took part, including an advisor or fallback model, so one
 model's rate does not price them. They also include attempts that were declined, some of
-which Anthropic does not bill. A run that raises logs no usage, though its tokens were
-still spent.
+which Anthropic does not bill.
+
+When ``run()`` raises, a ``run failed`` line shows the totals of every turn the runner
+handed back before that, including the turn whose tool call failed. The request that
+failed, timed out or was cancelled is not counted, and a run whose first request fails
+logs no usage line, though tokens may still have been spent.
 
 When a tool fails
 -----------------
