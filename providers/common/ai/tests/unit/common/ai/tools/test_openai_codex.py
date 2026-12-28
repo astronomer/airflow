@@ -133,9 +133,13 @@ def _build_item_completed(item: ThreadItem, turn_id: str = TURN_ID) -> Notificat
     )
 
 
-def _build_token_usage() -> Notification:
+def _build_token_usage(input_tokens: int = 3) -> Notification:
     breakdown = TokenUsageBreakdown(
-        cached_input_tokens=0, input_tokens=3, output_tokens=4, reasoning_output_tokens=0, total_tokens=7
+        cached_input_tokens=0,
+        input_tokens=input_tokens,
+        output_tokens=4,
+        reasoning_output_tokens=0,
+        total_tokens=input_tokens + 4,
     )
     return Notification(
         method="thread/tokenUsage/updated",
@@ -548,6 +552,108 @@ class TestRun:
 
         with pytest.raises(RuntimeError, match="without a turn/completed notification"):
             await ok_tools.run(_build_turn(stream))
+
+    @pytest.mark.parametrize(
+        ("steps", "error", "expected"),
+        [
+            pytest.param(
+                [_build_token_usage(), _build_turn_completed(TurnStatus.failed)],
+                RuntimeError,
+                ["LLM run failed (thread totals): input_tokens=3, output_tokens=4, total_tokens=7"],
+                id="failed-turn",
+            ),
+            pytest.param(
+                [_build_token_usage()],
+                RuntimeError,
+                ["LLM run failed (thread totals): input_tokens=3, output_tokens=4, total_tokens=7"],
+                id="no-turn-completed",
+            ),
+            pytest.param(
+                [_build_token_usage(), OSError("app-server is gone")],
+                OSError,
+                ["LLM run failed (thread totals): input_tokens=3, output_tokens=4, total_tokens=7"],
+                id="stream-raises",
+            ),
+            pytest.param(
+                [_build_token_usage(), asyncio.CancelledError()],
+                asyncio.CancelledError,
+                ["LLM run failed (thread totals): input_tokens=3, output_tokens=4, total_tokens=7"],
+                id="cancelled",
+            ),
+            pytest.param([_build_turn_completed(TurnStatus.failed)], RuntimeError, [], id="no-usage"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_failed_run_logs_the_latest_usage_it_received(
+        self, ok_tools, caplog, steps, error, expected
+    ):
+        async def _stream() -> AsyncIterator[Notification]:
+            for step in steps:
+                if isinstance(step, BaseException):
+                    raise step
+                yield step
+
+        with caplog.at_level(logging.INFO), pytest.raises(error):
+            await ok_tools.run(_build_turn(_stream()))
+
+        assert _usage_events(caplog) == expected
+        assert "Could not log the token usage of the failed run" not in caplog.messages
+
+    @pytest.mark.asyncio
+    async def test_a_tool_failure_logs_the_usage_reported_before_the_interrupt(self, denied_tools, caplog):
+        async def _stream() -> AsyncIterator[Notification]:
+            yield _build_token_usage()
+            await denied_tools._handlers["lookup"]({"key": "a"})
+            yield _build_token_usage(input_tokens=30)
+
+        with caplog.at_level(logging.INFO), pytest.raises(ToolCallError, match="PermissionError"):
+            await denied_tools.run(_build_turn(_stream()))
+
+        assert _usage_events(caplog) == [
+            "LLM run failed (thread totals): input_tokens=30, output_tokens=4, total_tokens=34"
+        ]
+
+    @pytest.mark.asyncio
+    @mock.patch(f"{MODULE}.log_framework_usage", autospec=True, side_effect=RuntimeError("log handler broke"))
+    async def test_a_failure_to_log_usage_does_not_replace_the_runs_failure(
+        self, mock_log_usage, denied_tools, caplog
+    ):
+        closed: list[bool] = []
+
+        async def _stream() -> AsyncIterator[Notification]:
+            try:
+                yield _build_token_usage()
+                await denied_tools._handlers["lookup"]({"key": "a"})
+                yield _build_token_usage()
+            finally:
+                closed.append(True)
+
+        stream = _stream()
+        with pytest.raises(ToolCallError, match="PermissionError"):
+            await denied_tools.run(_build_turn(stream))
+
+        mock_log_usage.assert_called_once()
+        assert "Could not log the token usage of the failed run" in caplog.messages
+        assert closed == [True]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_runs_usage_is_logged_when_closing_the_stream_also_fails(
+        self, denied_tools, caplog
+    ):
+        async def _stream() -> AsyncIterator[Notification]:
+            try:
+                yield _build_token_usage()
+                await denied_tools._handlers["lookup"]({"key": "a"})
+                yield _build_token_usage()
+            finally:
+                raise OSError("close failed")
+
+        with caplog.at_level(logging.INFO), pytest.raises(ToolCallError, match="PermissionError"):
+            await denied_tools.run(_build_turn(_stream()))
+
+        assert _usage_events(caplog) == [
+            "LLM run failed (thread totals): input_tokens=3, output_tokens=4, total_tokens=7"
+        ]
 
     @pytest.mark.asyncio
     async def test_a_tool_failure_interrupts_the_turn_and_raises(self):

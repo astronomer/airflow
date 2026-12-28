@@ -91,8 +91,13 @@ exception; give Codex that MCP server directly instead. Each tool:
 
 When ``run()`` returns, the task log shows ``input_tokens``, ``output_tokens`` and
 ``total_tokens`` from the thread's total usage, so on a thread that has run several turns
-they include the earlier ones. A run that raises logs no usage, though its tokens were still
-spent.
+they include the earlier ones.
+
+When ``run()`` raises after Codex reported usage for this turn, a
+``run failed (thread totals)`` line shows the last reported totals. Tokens spent after that
+report are not counted, including any after a tool failure interrupts the turn. If Codex
+reported nothing for this turn, no usage is logged, not even the totals of earlier turns,
+though tokens may still have been spent.
 
 The tool server only accepts requests that carry a bearer token. ``127.0.0.1`` is not a
 boundary between tasks: other processes on the same worker can connect to it. ``serve()``
